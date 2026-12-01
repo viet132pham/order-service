@@ -24,3 +24,10 @@ type OrderItem struct {
 	Quantity  int64
 	Price     int64
 }
+
+type User struct {
+	ID           int64
+	Email        string
+	PasswordHash string
+	CreatedAt    time.Time
+}

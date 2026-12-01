@@ -687,13 +687,24 @@ type UserRepository interface {
 - worker-backend: `migrations/`, `queries/`, `internal/`, `cmd/`, `go.mod`, `go.sum`, `sqlc.yaml`
 - worker-devops: `.env.example`, `Makefile`, `scripts/`, `README.md`, `docker-compose.yml`
 
-## T-301 | Stage 3 | assignee: worker-backend | status: todo
+## T-301 | Stage 3 | assignee: worker-backend | status: review
 **Goal**
 Tạo migration `000002_create_users` (bảng `users`, FK `NOT VALID`) theo mục "Schema". Thêm `queries/users.sql` (`CreateUser`, `GetUserByEmail`). Sửa `queries/orders.sql` để mọi câu đọc/ghi đơn lọc theo `user_id`. Chạy `sqlc generate`.
 **File được sửa**: `migrations/000002_create_users.up.sql`, `migrations/000002_create_users.down.sql`, `queries/users.sql`, `queries/orders.sql`, `internal/db/**` (sinh bằng sqlc)
 **File KHÔNG được sửa**: `migrations/000001_*` (đã chạy, không sửa), `Makefile`, `scripts/**`, `README.md`
 **Done khi**: trên DB dev đang có dữ liệu, `make migrate-up` chạy không lỗi; `make migrate-down` (lùi 000002) rồi `make migrate-up` lại chạy được. Chỉ chạy trên `orders_test` khi cần thử down, KHÔNG xóa dữ liệu dev. `sqlc generate` chạy lại không đổi file; `go build ./...` qua. INSERT đơn với `user_id` không tồn tại bị FK chặn.
-**Review note**: (worker ghi)
+**Review note**:
+- Luồng: `000002` up tạo `users` (email UNIQUE, password_hash, created_at) rồi `ALTER TABLE orders ADD CONSTRAINT orders_user_id_fkey ... NOT VALID`; down bỏ FK trước rồi DROP `users` (không CASCADE). `queries/users.sql`: `CreateUser`, `GetUserByEmail`. `queries/orders.sql`: `GetOrder`, `ListOrders`, `GetOrderStatusForUpdate`, `UpdateOrderStatus` đều thêm `AND user_id = ...` (dùng `sqlc.arg` cho tên tham số rõ). `CreateOrder` không đổi (user_id đã là tham số).
+- Đã kiểm tra:
+  - Postgres tạm `os-backend-mig-test` (cổng 55433, không volume): up 1 → INSERT đơn `user_id=1` (giả lập dữ liệu dev cũ) → up 000002 OK, `convalidated = f` → INSERT đơn `user_id=999` bị chặn (`violates foreign key constraint "orders_user_id_fkey"`) → tạo user rồi INSERT đơn hợp lệ OK → email trùng bị `users_email_key` chặn → down 1 OK (bảng orders còn nguyên 2 đơn) → up lại OK, version 2. Đã `docker stop`.
+  - DB dev (có 3 đơn `user_id=1`, chưa có user): `make migrate-up` → `2/u create_users`, version 2, dirty f, vẫn 3 đơn. KHÔNG chạy `migrate-down` trên DB dev (theo quy tắc không xóa dữ liệu dev).
+  - `sqlc generate` chạy lại: md5 của `internal/db/*` không đổi.
+  - `go build ./internal/db/` qua. `go build ./...` CHƯA qua ở commit này: chữ ký hàm sqlc đổi (thêm user_id) nên `internal/repository` lỗi biên dịch, mà T-301 không được sửa repository. Qua lại từ T-303 (repository), hết hẳn ở T-305 (cmd/api). Spec tự mâu thuẫn nhẹ ở điểm này, không chặn.
+- Lưu ý vận hành: DB dev giờ đã ở version 2. Code CŨ (main) gọi `POST /orders` với `user_id: 1` sẽ bị FK chặn → 500, vì chưa có user id 1. Smoke bản cũ trên main sẽ fail bước tạo đơn cho tới khi Stage 3 merge.
+- 3 chỗ dễ sai nhất:
+  1. Quên `NOT VALID` → migration fail trên DB dev vì đơn cũ `user_id=1` không có user.
+  2. File down DROP `users` trước khi bỏ FK → lỗi "other objects depend on it" (hoặc dùng CASCADE thì âm thầm xóa luôn FK, che lỗi).
+  3. Lọc user ở `GetOrder` mà quên ở `GetOrderStatusForUpdate`/`UpdateOrderStatus` → user B vẫn PATCH được đơn của A. Ở đây cả 4 câu đọc/ghi đơn đều có `user_id`.
 
 ## T-302 | Stage 3 | assignee: worker-backend | status: todo
 **Goal**
