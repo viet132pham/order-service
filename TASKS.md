@@ -152,7 +152,7 @@ Object lỗi (mọi lỗi đều dùng format này, không có field khác):
 Ngoại lệ đã biết: panic bị `middleware.Recoverer` của chi bắt và trả 500 dạng text, không phải JSON. Chấp nhận ở Stage 1, xem lại ở Stage 7b.
 - Chưa có tầng `service`: logic còn ít, thêm ở Stage 2 khi có transaction. Validate viết tay, không dùng thư viện validator.
 
-## T-101 | Stage 1 | assignee: worker-backend | status: review
+## T-101 | Stage 1 | assignee: worker-backend | status: done
 **Goal**
 Package `internal/repository`: struct `Order`, `OrderItem`, các hằng số status, hàm `CanTransition(from, to)`, lỗi `ErrNotFound`, interface `OrderRepository` (Create, GetByID, List(limit, offset), UpdateStatus), và bản cài đặt in-memory (map + `sync.RWMutex`).
 Giải thích trong chú thích: vì sao cần interface (Stage 2 thay bằng Postgres mà handler không đổi), vì sao cần mutex (nhiều request chạy song song → data race).
@@ -179,7 +179,7 @@ Luồng chạy:
 2. Tách đọc và ghi của `UpdateStatus` ra hai lần khóa → hai request song song cùng thấy `pending` rồi cùng ghi. Phải giữ một `Lock` cho cả ba bước.
 3. `List` dựa vào việc ID liền nhau (không có Delete): đơn thứ offset+1 tính từ mới nhất có ID = `lastID - offset`. Thêm Delete thì phải gom key rồi sort giảm dần; không duyệt map (map Go không có thứ tự). Stage 2 SQL phải `ORDER BY created_at DESC, id DESC`, thiếu `id DESC` thì hai đơn trùng giờ có thể lặp/sót giữa các trang.
 
-## T-102 | Stage 1 | assignee: worker-backend | status: review
+## T-102 | Stage 1 | assignee: worker-backend | status: done
 **Goal**
 Helper trả JSON trong `internal/handler`: `writeJSON(w, status, v)` và `writeError(w, status, code, msg)` theo format lỗi thống nhất ở trên.
 
@@ -202,7 +202,7 @@ Luồng chạy:
 2. Encode thẳng ra `w` sau `WriteHeader(200)`: mã hóa lỗi thì 200 đã gửi đi, client nhận 200 kèm body hỏng. Vì vậy Marshal trước.
 3. Trả `err.Error()` của lỗi nội bộ cho client → lộ IP DB, câu SQL. Mọi lỗi 500 phải đi qua `writeInternalError`.
 
-## T-103 | Stage 1 | assignee: worker-backend | status: review
+## T-103 | Stage 1 | assignee: worker-backend | status: done
 **Goal**
 Handler cho 4 endpoint, nhận `repository.OrderRepository` qua struct (dependency injection), có hàm `Routes()` trả `chi.Router`:
 - `POST /orders` → 201. Validate: `user_id > 0`, có ít nhất 1 item, `quantity > 0`, `price >= 0`. Server tự tính `total`, status mặc định `pending`.
@@ -233,7 +233,7 @@ Sửa theo review vòng 2: thêm `product_id <= 0` → 400 (+ case test); 3 case
 2. `price * quantity` tràn int64 → total âm. Phải kiểm tra `quantity <= (MaxInt64 - total) / price` TRƯỚC khi nhân.
 3. Phân biệt 400 và 409 ở PATCH: kiểm tra `Status.Valid()` trước khi gọi repo, nếu không `"done"` sẽ ra 409 thay vì 400.
 
-## T-104 | Stage 1 | assignee: worker-backend | status: review
+## T-104 | Stage 1 | assignee: worker-backend | status: done
 **Goal**
 Nối mọi thứ trong `cmd/api/main.go`: tạo repo in-memory, handler, chi router với middleware RequestID + Logger + Recoverer, đọc cổng từ biến môi trường `PORT` (mặc định `8080`), `http.Server` có `ReadHeaderTimeout` (chống Slowloris). Graceful shutdown để Stage 3.
 
