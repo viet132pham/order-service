@@ -155,7 +155,7 @@ Nối mọi thứ trong `cmd/api/main.go`: tạo repo in-memory, handler, chi ro
 **Done khi**: `make run` rồi `curl` được cả 4 endpoint.
 **Review note**: (lead ghi)
 
-## T-105 | Stage 1 | assignee: worker-devops | status: todo
+## T-105 | Stage 1 | assignee: worker-devops | status: review
 **Goal**
 Script smoke test `scripts/smoke.sh` dùng `curl` + `jq`: tạo đơn, lấy lại theo id, list, đổi status hợp lệ (200) và không hợp lệ (409), lấy id không tồn tại (404). Sai ở bước nào thì in bước đó và `exit 1`. Đọc `BASE_URL` từ env (mặc định `http://localhost:8080`). Dùng `set -euo pipefail`.
 Thêm target `smoke` vào Makefile. Cập nhật README: mục "Cách chạy" có ví dụ curl cho 4 endpoint.
@@ -164,7 +164,22 @@ Thêm target `smoke` vào Makefile. Cập nhật README: mục "Cách chạy" c�
 **File KHÔNG được sửa**: `go.mod`, `cmd/**`, `internal/**`, `TASKS.md`
 **Phụ thuộc**: viết theo spec API ở trên được ngay; chạy thật cần T-104 đã merge.
 **Done khi**: `make run` (terminal 1) + `make smoke` (terminal 2) in OK cho mọi bước.
-**Review note**: (lead ghi)
+**Review note** (worker-devops):
+CHƯA chạy `make smoke` với API thật vì T-104 chưa merge. Đã kiểm tra:
+- `bash -n scripts/smoke.sh` (chỉ kiểm tra cú pháp, không chạy): OK.
+- Nhánh lỗi: `BASE_URL=http://localhost:1` → in `FAIL [1. POST /orders → 201]: không gọi được ...`, exit 1.
+- Luồng đúng: chạy với một server giả viết theo spec Stage 1 (file tạm, không commit) → 6 bước OK, exit 0. Cần chạy lại với API thật sau T-104.
+Luồng chạy:
+1. `make smoke` → `bash scripts/smoke.sh`; `BASE_URL` lấy từ env, mặc định `http://localhost:8080`.
+2. Kiểm tra có `curl`, `jq`; tạo file tạm chứa body, `trap ... EXIT` xoá file khi kết thúc.
+3. Hàm `req` gọi curl: body ghi vào file, status code lấy qua `-w '%{http_code}'`.
+4. `expect_status` so status code; `expect_json` dùng `jq -e` kiểm tra field (sai/thiếu field/không phải JSON → fail).
+5. Các bước: POST tạo đơn (201, pending, total 100000) → GET theo id (200) → list (200, data là mảng) → PATCH paid (200) → PATCH pending (409, INVALID_TRANSITION) → GET id 999999999 (404, NOT_FOUND).
+6. Bước nào sai thì `fail` in tên bước, lý do, body response rồi `exit 1`; đủ 6 bước thì in `SMOKE TEST PASS`.
+3 chỗ dễ sai nhất:
+- Script giả định response POST/GET/PATCH trả thẳng object order (`.id`, `.status`, `.total`), không bọc trong `{"data": ...}`. Spec chỉ nói rõ dạng bọc cho list; nếu T-103 bọc cả đơn lẻ thì phải sửa các biểu thức jq.
+- Chạy smoke nhiều lần trên cùng server: bước 3 vẫn đúng (chỉ cần ≥1 đơn), nhưng nếu đã có hơn 999999999 đơn thì bước 6 sai. Với in-memory thì không xảy ra; sang Postgres có dữ liệu thật cần chọn id khác.
+- Thiếu `|| fail` sau curl: `set -e` sẽ dừng script khi server chưa chạy mà không in bước nào hỏng. Đừng xoá phần này khi sửa script.
 
 ---
 

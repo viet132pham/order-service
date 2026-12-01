@@ -4,7 +4,7 @@
 
 # .PHONY: báo cho make biết đây là tên lệnh, không phải tên file.
 # Nếu lỡ có file tên "test" trong thư mục, make vẫn chạy target test.
-.PHONY: run worker test vet lint
+.PHONY: run worker test vet lint smoke
 
 # run: chạy HTTP API (cmd/api)
 run:
@@ -25,3 +25,7 @@ vet:
 # lint: TẠM THỜI chỉ gọi go vet vì golangci-lint chưa cài; Stage 7 thay bằng golangci-lint run
 lint:
 	go vet ./...
+
+# smoke: gọi thử 4 endpoint vào API đang chạy (chạy `make run` ở terminal khác trước)
+smoke:
+	bash scripts/smoke.sh
