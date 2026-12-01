@@ -39,6 +39,22 @@ Redis trong Compose chỉ làm cache và bộ đếm rate limit nên KHÔNG lưu
 Dev dùng Redis DB số 0 (`REDIS_URL=.../0`), test tích hợp dùng DB số 1 (`TEST_REDIS_URL=.../1`).
 `POST /auth/login` giới hạn 10 lần/phút/IP; `make smoke` gọi login 3 lần, nên chạy liền quá 3 lần trong một phút sẽ bị 429.
 
+## Chạy bằng Docker
+
+Chạy cả api trong container (không cần Go hay `migrate` trên máy, chỉ cần Docker):
+
+```bash
+cp .env.example .env                        # cần JWT_SECRET; thiếu thì compose báo lỗi ngay
+make up                                     # build image api, bật postgres + redis, chạy migrate, bật api; đợi healthy
+BASE_URL=http://localhost:$API_PORT make smoke   # API_PORT lấy từ .env (mặc định 8080)
+make logs                                   # xem log api
+make down                                   # tắt tất cả, GIỮ dữ liệu Postgres
+```
+
+Cổng 8080 trên máy đã bị chiếm: `API_PORT=8082 make up` rồi `BASE_URL=http://localhost:8082 make smoke`.
+`make up` chạy song song với `make run` được, miễn là `PORT` và `API_PORT` khác nhau.
+Image `order-service-api:dev` không có shell: không `docker exec ... sh` được, xem log bằng `make logs`.
+
 Lệnh khác:
 
 ```bash
@@ -98,6 +114,8 @@ _(điền ở stage sau)_
 - **Index `orders (user_id, created_at DESC, id DESC)`**: khớp đúng truy vấn "đơn của một user, mới nhất trước". Postgres đọc theo thứ tự của index, không phải sắp xếp lại. `id DESC` để thứ tự ổn định khi hai đơn trùng `created_at`.
 - **Cache-aside cho `GET /orders/{id}`** (app tự đọc Redis trước; không có thì đọc Postgres rồi ghi vào Redis, TTL 60s): khi đổi trạng thái thì XÓA key chứ không ghi giá trị mới, vì hai request cập nhật song song có thể ghi giá trị cũ đè lên giá trị mới. Vẫn còn một khe nhỏ (request đọc DB ra bản cũ, ghi vào cache sau khi request khác vừa xóa key); TTL 60s là giới hạn trên của thời gian dữ liệu cũ. Redis lỗi thì đọc thẳng DB, API không hỏng.
 - **Rate limit `POST /auth/login` kiểu fixed window** (đếm số lần trong từng khung 60s cố định, `INCR` + `EXPIRE` trong Redis): 10 lần/phút/IP, đúng hay sai mật khẩu đều tính. Đơn giản, nhưng quanh ranh giới hai khung có thể lọt tới 2× giới hạn; cần chặt hơn thì đổi sang sliding window. IP lấy từ kết nối TCP, KHÔNG tin `X-Forwarded-For` vì client tự đặt header này được (mỗi request giả một IP là vượt giới hạn). Redis lỗi thì cho qua (fail-open): ưu tiên người dùng đăng nhập được hơn là chặn tất cả.
+- **Image api multi-stage + distroless + non-root**: stage build có Go toolchain, stage chạy (`distroless/static`) chỉ có binary tĩnh, chạy bằng user `nonroot` (uid 65532). Image nhỏ (dưới 30MB), không shell, không package manager → ít lỗ hổng, kẻ tấn công vào được container cũng khó làm gì. Healthcheck vì thế gọi chính binary (`/api -healthcheck`) thay vì `curl`.
+- **Migration chạy bằng service `migrate` riêng**, chạy một lần rồi thoát; api chỉ khởi động khi migrate exit 0 (`service_completed_successfully`). Không để api tự migrate: nhiều bản api cùng migrate sẽ tranh nhau, và migrate lỗi thì api không được chạy trên schema cũ.
 - **Tiền là `BIGINT` theo đơn vị VND**: số nguyên cộng trừ chính xác. Float sai số khi cộng tiền (0.1 + 0.2 ≠ 0.3), còn VND không có phần lẻ nên không cần `NUMERIC`.
 
 ## Chưa làm / định hướng

@@ -34,7 +34,8 @@ export POSTGRES_USER POSTGRES_PASSWORD POSTGRES_DB POSTGRES_PORT REDIS_PORT DATA
 # Nếu lỡ có file tên "test" trong thư mục, make vẫn chạy target test.
 .PHONY: run worker test vet lint smoke \
 	db-up db-down db-psql db-reset redis-cli \
-	migrate-up migrate-down migrate-create migrate-test sqlc test-integration
+	migrate-up migrate-down migrate-create migrate-test sqlc test-integration \
+	docker-build up down logs
 
 # ---- Go ----
 
@@ -115,3 +116,25 @@ sqlc:
 # -count=1 tắt cache kết quả test: DB thay đổi nhưng code không đổi thì Go vẫn tưởng test cũ còn đúng.
 test-integration: migrate-test
 	TEST_DATABASE_URL="$(TEST_DATABASE_URL)" TEST_REDIS_URL="$(TEST_REDIS_URL)" go test -race -count=1 ./...
+
+# ---- Chạy toàn bộ bằng Docker (api trong container) ----
+# Không target nào dùng "-v": volume pgdata (dữ liệu Postgres) luôn được giữ.
+
+# docker-build: build image order-service-api:dev từ Dockerfile
+docker-build:
+	docker compose build api
+
+# up: build lại image api rồi bật mọi service (postgres, redis, migrate, api) chạy nền.
+# --wait đợi tới khi mọi service healthy (migrate phải exit 0); có service lỗi thì lệnh trả lỗi.
+# Đổi cổng api trên máy: API_PORT=8082 make up
+up:
+	docker compose up -d --build --wait
+
+# down: tắt và xóa container, GIỮ volume (dữ liệu Postgres còn). Giống db-down: tắt cả Postgres/Redis
+# mà các worktree khác đang dùng chung.
+down:
+	docker compose down
+
+# logs: xem log api theo thời gian thực (Ctrl+C để thoát, container vẫn chạy)
+logs:
+	docker compose logs -f api

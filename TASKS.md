@@ -1036,7 +1036,7 @@ Thiết kế chung cho Stage 5 (lead quyết, worker làm theo):
   2. Đặt `/healthz` trong nhóm `requireAuth` hoặc sau rate limit → 401/429; hoặc kiểm Redis → Redis sập làm api unhealthy dù vẫn phục vụ được (fail-open).
   3. Ping không có timeout (hoặc timeout ≥ 2s của client) → DB treo thì healthcheck bị cắt bởi timeout thay vì nhận 503 rõ ràng.
 
-## T-502 | Stage 5 | assignee: worker-devops | status: todo
+## T-502 | Stage 5 | assignee: worker-devops | status: done
 **Goal**
 - `Dockerfile`, `.dockerignore` theo mục "Dockerfile". Chú thích tiếng Việt giải thích từng lớp.
 - `docker-compose.yml`: thêm `migrate` và `api` theo các mục trên. Giữ nguyên `postgres`, `redis` (KHÔNG đổi cấu hình làm container cũ bị tạo lại vô cớ).
@@ -1059,7 +1059,19 @@ Thiết kế chung cho Stage 5 (lead quyết, worker làm theo):
 - `API_PORT=8082 docker compose up -d --wait` → postgres, redis, api healthy; migrate `Exited (0)`.
 - `BASE_URL=http://localhost:8082 make smoke` PASS 2 lần.
 - `.env` không có trong image (`docker run --rm --entrypoint /api order-service-api:dev -h` không cần; kiểm bằng `docker save` hoặc `docker history` rằng không COPY `.env`).
-**Review note**: (worker ghi)
+**Review note** (worker-devops, lượt 1: viết xong, CHƯA kiểm phần cần T-501):
+- Đã kiểm:
+  - `docker compose config -q` OK; thiếu `JWT_SECRET` → compose báo lỗi ngay (exit 15).
+  - `docker compose build api` qua; image `order-service-api:dev` 14.8MB (binary 12.7MB).
+  - `docker run --rm --entrypoint "" order-service-api:dev id` lỗi `executable file not found` (không có shell/id).
+  - `docker inspect` → `User=65532`, `Entrypoint=[/api]`.
+  - `.env` không có trong image: `docker history` không có lệnh nào nhắc `.env`; `docker export` chỉ thấy file `api` của ta.
+  - `docker compose run --rm --no-deps migrate` 2 lần → `no change`, exit 0 (DB ở version 2).
+  - gofmt sạch; `go vet`, `go test ./...` xanh; `make -n docker-build up down logs` đúng lệnh, không target nào dùng `-v`.
+- Tag migrate: `migrate/migrate:v4.19.1` (đã `docker pull` thành công; bản mới nhất có trong v4.19.x).
+- Lưu ý cho lead: config-hash của postgres khác nhau giữa các worktree vì bind mount `./scripts/db-init` là đường dẫn tuyệt đối theo worktree (có sẵn từ trước, không do T-502). Container hiện tại tạo từ `/home/zit/order-service`. Chạy `up`/`run` (không `--no-deps`) từ os-devops/os-backend sẽ TẠO LẠI container postgres (dữ liệu vẫn còn vì volume giữ nguyên, nhưng gián đoạn worker khác). Vì vậy migrate kiểm bằng `--no-deps`; `up --wait` nên chạy từ worktree `order-service` sau khi merge.
+- `.env` của worktree os-devops (bản cũ, không commit) thiếu `JWT_SECRET`/`REDIS_URL`; kiểm tra bằng `export JWT_SECRET=...`.
+- Chưa kiểm (chờ T-501): `API_PORT=8082 docker compose up -d --wait` (api healthy, migrate Exited 0), `make smoke` 2 lần.
 
 ---
 
@@ -1259,3 +1271,12 @@ Kiểm tra trên bản gộp main + 2 nhánh, dùng Postgres + Redis của compo
 - `-healthcheck` rẽ nhánh trước `config.Load`; worker thử với `env -i` (không có biến nào) vẫn exit 0. Đúng ý: healthcheck trong container không cần secret.
 - Ping có timeout 1s, không kiểm Redis, body 503 không lộ lỗi driver: đúng spec.
 - Chấp nhận: mỗi 5s có một dòng log của `middleware.Logger` cho `/healthz`. Tách router chỉ để bớt log là chưa đáng.
+
+## Review T-502 (worker-devops, fb7ae00) — APPROVE, ĐÃ MERGE (lead kiểm nốt phần chờ T-501)
+Worker làm xong phần build ở lượt 1 và để status `in-progress`, chờ T-501. Lead merge T-501 trước, rồi kiểm phần còn lại NGAY TRONG worktree `order-service` (`git merge --no-commit`). Lý do: compose tính cấu hình postgres theo đường dẫn tuyệt đối của bind mount `./scripts/db-init`, nên chạy `up` từ worktree khác sẽ tạo lại container postgres. Worker đã phát hiện điểm này: rất tốt.
+- gofmt, go vet sạch; `go test -race` xanh; `make test-integration` xanh.
+- `docker compose build api` qua. Image `order-service-api:dev` 15.3MB; không có shell; `User=65532`; `.env` không có trong image (`.dockerignore`, worker kiểm bằng `docker export`).
+- `API_PORT=8082 docker compose up -d --wait`: postgres, redis, api healthy; migrate `Exited (0)`. Container postgres GIỮ NGUYÊN ID (không bị tạo lại), dữ liệu dev còn.
+- `BASE_URL=http://localhost:8082 make smoke` với api TRONG CONTAINER: PASS 2 lần. `/healthz` → `{"status":"ok"}`. Log api không chứa password/secret.
+- migrate ghim `v4.19.1`; `${JWT_SECRET:?}` làm compose báo lỗi ngay khi thiếu; host `postgres`/`redis` thay vì `localhost`. Makefile không có target nào dùng `-v`.
+- Ghi chú: `.env` của từng worktree là file riêng, không commit. Lead đã tạo `.env` cho worktree `order-service` từ `.env.example` (giá trị dev). `.env` của os-devops đã cũ (thiếu `JWT_SECRET`, `REDIS_URL`), nên chạy lại `cp .env.example .env` ở đó.
