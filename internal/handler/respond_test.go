@@ -43,6 +43,7 @@ func TestWriteError(t *testing.T) {
 		{http.StatusUnauthorized, codeUnauthorized, "missing or invalid access token"},
 		{http.StatusUnauthorized, codeInvalidCredentials, invalidCredentialsMsg},
 		{http.StatusConflict, codeEmailTaken, "email already registered"},
+		{http.StatusTooManyRequests, codeRateLimited, "too many login attempts, try again later"},
 		{http.StatusInternalServerError, codeInternal, internalErrorMsg},
 	}
 	for _, tt := range tests {

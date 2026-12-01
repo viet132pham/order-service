@@ -76,7 +76,7 @@ func TestAuthAPI(t *testing.T) {
 			}
 			req := httptest.NewRequest("POST", tt.path, strings.NewReader(tt.body))
 			rec := httptest.NewRecorder()
-			NewRouter(repository.NewMemoryRepository(), users, testTokens).ServeHTTP(rec, req)
+			NewRouter(repository.NewMemoryRepository(), users, testTokens, allowAll).ServeHTTP(rec, req)
 
 			if rec.Code != tt.wantCode {
 				t.Fatalf("muốn status %d, được %d, body=%s", tt.wantCode, rec.Code, rec.Body)
@@ -141,7 +141,7 @@ func wantToken(t *testing.T, b []byte) {
 // POST /orders → đơn mang user_id của chính user đó.
 func TestLoginThenUseToken(t *testing.T) {
 	repo := repository.NewMemoryRepository()
-	router := NewRouter(repo, repo, testTokens)
+	router := NewRouter(repo, repo, testTokens, allowAll)
 	do := func(method, path, body, authz string) *httptest.ResponseRecorder {
 		req := httptest.NewRequest(method, path, strings.NewReader(body))
 		if authz != "" {

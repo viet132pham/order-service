@@ -40,7 +40,10 @@ type OrderHandler struct {
 // r.Group: nhóm route dùng chung middleware mà không đổi tiền tố đường dẫn. requireAuth
 // chỉ áp cho các route trong nhóm; route lạ hoặc sai method (404/405) trả lỗi ngay,
 // không cần token (không lộ gì vì không có dữ liệu nào được trả).
-func NewRouter(orders repository.OrderRepository, users repository.UserRepository, tokens *auth.TokenManager) chi.Router {
+//
+// limiter giới hạn số lần gọi /auth/login theo IP (r.With chỉ gắn middleware cho đúng route đó).
+// main.go truyền *ratelimit.Limiter; test truyền bản giả. Không được truyền nil (panic khi login).
+func NewRouter(orders repository.OrderRepository, users repository.UserRepository, tokens *auth.TokenManager, limiter loginLimiter) chi.Router {
 	oh := &OrderHandler{repo: orders}
 	ah := &AuthHandler{users: users, tokens: tokens}
 	r := chi.NewRouter()
@@ -53,7 +56,7 @@ func NewRouter(orders repository.OrderRepository, users repository.UserRepositor
 	})
 
 	r.Post("/auth/register", ah.register)
-	r.Post("/auth/login", ah.login)
+	r.With(rateLimitLogin(limiter)).Post("/auth/login", ah.login)
 
 	r.Group(func(r chi.Router) {
 		r.Use(requireAuth(tokens))

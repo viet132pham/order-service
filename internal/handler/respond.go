@@ -21,6 +21,7 @@ const (
 	codeUnauthorized       = "UNAUTHORIZED"        // thiếu/sai/hết hạn Bearer token → 401
 	codeInvalidCredentials = "INVALID_CREDENTIALS" // login sai email HOẶC mật khẩu (cùng mã) → 401
 	codeEmailTaken         = "EMAIL_TAKEN"         // đăng ký email đã có → 409
+	codeRateLimited        = "RATE_LIMITED"        // gọi quá nhiều lần (login) → 429, kèm Retry-After
 )
 
 // internalErrorMsg là câu DUY NHẤT trả cho client khi lỗi 500 (theo bảng CHỐT).
