@@ -1,4 +1,4 @@
-// Package repository là tầng lưu trữ đơn hàng (order).
+// Package repository là tầng lưu trữ đơn hàng (order) và người dùng (user).
 //
 // Repository (kho dữ liệu) là lớp duy nhất biết dữ liệu nằm ở đâu (RAM, Postgres...).
 // Handler HTTP chỉ gọi qua interface OrderRepository, không biết bên dưới là gì.
@@ -51,12 +51,13 @@ func CanTransition(from, to Status) bool {
 }
 
 // Các lỗi chuẩn của repository. Handler so sánh bằng errors.Is để chọn HTTP status:
-// ErrNotFound → 404, ErrInvalidTransition → 409.
+// ErrNotFound → 404 (hoặc 401 khi login), ErrInvalidTransition → 409, ErrEmailTaken → 409.
 // Lỗi thường gặp: so sánh bằng `err == ErrNotFound` sẽ sai khi lỗi đã bị bọc
 // (wrap) bằng fmt.Errorf("%w"), nên luôn dùng errors.Is.
 var (
-	ErrNotFound          = errors.New("order not found")
+	ErrNotFound          = errors.New("not found") // dùng chung cho đơn và user
 	ErrInvalidTransition = errors.New("invalid status transition")
+	ErrEmailTaken        = errors.New("email already registered")
 )
 
 // OrderItem là một dòng sản phẩm trong đơn.
@@ -71,7 +72,7 @@ type OrderItem struct {
 // Order là một đơn hàng. Tag `json:"..."` quy định tên field khi trả ra API.
 type Order struct {
 	ID        int64       `json:"id"`      // repository tự gán khi Create
-	UserID    int64       `json:"user_id"` // Stage 1 lấy từ body, Stage 3 lấy từ JWT
+	UserID    int64       `json:"user_id"` // chủ đơn; từ Stage 3 handler gán từ JWT, không lấy từ body
 	Status    Status      `json:"status"`
 	Items     []OrderItem `json:"items"`
 	Total     int64       `json:"total"` // tổng tiền VND, handler tính từ Items
@@ -89,21 +90,46 @@ type Order struct {
 // Vì sao có context.Context ở mọi hàm: bản Postgres cần ctx để hủy câu truy vấn khi
 // client ngắt kết nối hoặc hết thời gian chờ. Có sẵn từ bây giờ để chữ ký hàm
 // không phải đổi ở Stage 2. Bản in-memory chưa dùng tới ctx.
+//
+// Phân quyền (Stage 3): GetByID, List, UpdateStatus nhận userID và CHỈ đụng tới đơn của
+// user đó. Lọc nằm ở repository (Postgres: WHERE ... AND user_id = $n) chứ không để handler
+// lấy đơn ra rồi tự so user_id: đặt ở đây thì không handler nào "quên" lọc được.
+// Đơn của user khác trả ErrNotFound, giống hệt đơn không tồn tại (không lộ là đơn có thật).
 type OrderRepository interface {
 	// Create lưu đơn mới, tự gán ID, CreatedAt, UpdatedAt và trả về đơn đã lưu.
-	// Không tự tính Total hay đặt Status: việc đó của handler.
+	// Không tự tính Total hay đặt Status: việc đó của handler. o.UserID do handler gán từ token.
 	Create(ctx context.Context, o Order) (Order, error)
 
-	// GetByID lấy đơn theo id. Không có → ErrNotFound.
-	GetByID(ctx context.Context, id int64) (Order, error)
+	// GetByID lấy đơn theo id của userID. Không có, hoặc là đơn của user khác → ErrNotFound.
+	GetByID(ctx context.Context, userID, id int64) (Order, error)
 
-	// List trả tối đa limit đơn, bỏ qua offset đơn đầu, sắp mới nhất trước
+	// List trả các đơn CỦA userID: tối đa limit đơn, bỏ qua offset đơn đầu, sắp mới nhất trước
 	// (created_at DESC, id DESC). id DESC là khóa phụ: hai đơn trùng created_at vẫn có
 	// thứ tự cố định, nên phân trang không lặp và không sót đơn.
 	// Không còn đơn nào → slice rỗng, không phải lỗi.
-	List(ctx context.Context, limit, offset int) ([]Order, error)
+	List(ctx context.Context, userID int64, limit, offset int) ([]Order, error)
 
-	// UpdateStatus đổi trạng thái đơn và trả về đơn sau khi đổi.
-	// Không có đơn → ErrNotFound; sai luật chuyển → ErrInvalidTransition.
-	UpdateStatus(ctx context.Context, id int64, to Status) (Order, error)
+	// UpdateStatus đổi trạng thái đơn của userID và trả về đơn sau khi đổi.
+	// Không có đơn (hoặc đơn của user khác) → ErrNotFound; sai luật chuyển → ErrInvalidTransition.
+	UpdateStatus(ctx context.Context, userID, id int64, to Status) (Order, error)
+}
+
+// User là một tài khoản đăng nhập.
+// PasswordHash có tag `json:"-"`: encoding/json BỎ QUA field này, nên dù lỡ trả nguyên
+// struct User ra API thì hash mật khẩu cũng không bao giờ lọt ra ngoài.
+type User struct {
+	ID           int64     `json:"id"`
+	Email        string    `json:"email"` // đã chuẩn hóa (chữ thường, không khoảng trắng 2 đầu)
+	PasswordHash string    `json:"-"`
+	CreatedAt    time.Time `json:"created_at"`
+}
+
+// UserRepository lưu và tìm user. Email truyền vào phải ĐÃ chuẩn hóa (handler làm),
+// repository so sánh nguyên văn.
+type UserRepository interface {
+	// CreateUser tạo user mới. Email đã có → ErrEmailTaken.
+	CreateUser(ctx context.Context, email, passwordHash string) (User, error)
+
+	// GetUserByEmail tìm user theo email. Không có → ErrNotFound.
+	GetUserByEmail(ctx context.Context, email string) (User, error)
 }

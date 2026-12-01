@@ -73,12 +73,20 @@ func (q *Queries) CreateOrderItem(ctx context.Context, arg CreateOrderItemParams
 
 const getOrder = `-- name: GetOrder :one
 SELECT id, user_id, status, total, created_at, updated_at FROM orders
-WHERE id = $1
+WHERE id = $1 AND user_id = $2
 `
 
-// Lấy một đơn theo id. Không có → pgx.ErrNoRows (repository đổi thành ErrNotFound).
-func (q *Queries) GetOrder(ctx context.Context, id int64) (Order, error) {
-	row := q.db.QueryRow(ctx, getOrder, id)
+type GetOrderParams struct {
+	ID     int64
+	UserID int64
+}
+
+// Lấy một đơn theo id, CHỈ khi đơn thuộc user_id cho trước.
+// Không có, hoặc đơn của user khác → pgx.ErrNoRows (repository đổi thành ErrNotFound).
+// Vì sao lọc ngay trong SQL: handler không thể "quên" kiểm tra chủ đơn, và user khác
+// nhận 404 giống hệt đơn không tồn tại (không lộ việc đơn đó có thật).
+func (q *Queries) GetOrder(ctx context.Context, arg GetOrderParams) (Order, error) {
+	row := q.db.QueryRow(ctx, getOrder, arg.ID, arg.UserID)
 	var i Order
 	err := row.Scan(
 		&i.ID,
@@ -93,15 +101,21 @@ func (q *Queries) GetOrder(ctx context.Context, id int64) (Order, error) {
 
 const getOrderStatusForUpdate = `-- name: GetOrderStatusForUpdate :one
 SELECT status FROM orders
-WHERE id = $1
+WHERE id = $1 AND user_id = $2
 FOR UPDATE
 `
 
+type GetOrderStatusForUpdateParams struct {
+	ID     int64
+	UserID int64
+}
+
 // Đọc trạng thái hiện tại VÀ khóa dòng (FOR UPDATE) cho tới khi transaction kết thúc.
+// Chỉ khóa đơn của đúng user_id: đơn của user khác → pgx.ErrNoRows → ErrNotFound (404).
 // Transaction khác muốn đổi đơn này phải chờ, nên không có chuyện hai request cùng thấy
 // "pending" rồi cùng ghi đè. Phải gọi BÊN TRONG transaction, gọi ngoài thì khóa nhả ngay.
-func (q *Queries) GetOrderStatusForUpdate(ctx context.Context, id int64) (string, error) {
-	row := q.db.QueryRow(ctx, getOrderStatusForUpdate, id)
+func (q *Queries) GetOrderStatusForUpdate(ctx context.Context, arg GetOrderStatusForUpdateParams) (string, error) {
+	row := q.db.QueryRow(ctx, getOrderStatusForUpdate, arg.ID, arg.UserID)
 	var status string
 	err := row.Scan(&status)
 	return status, err
@@ -144,23 +158,28 @@ func (q *Queries) ListItemsByOrderIDs(ctx context.Context, orderIds []int64) ([]
 
 const listOrders = `-- name: ListOrders :many
 SELECT id, user_id, status, total, created_at, updated_at FROM orders
+WHERE user_id = $1
 ORDER BY created_at DESC, id DESC
-LIMIT $2::bigint OFFSET $1::bigint
+LIMIT $3::bigint OFFSET $2::bigint
 `
 
 type ListOrdersParams struct {
+	UserID int64
 	Offset int64
 	Limit  int64
 }
 
-// Một trang đơn, mới nhất trước. id DESC là khóa phụ: hai đơn trùng created_at vẫn có thứ
+// Một trang đơn CỦA MỘT USER, mới nhất trước.
+// WHERE user_id + ORDER BY created_at DESC, id DESC khớp đúng index orders_user_created_idx
+// (user_id, created_at DESC, id DESC): Postgres đọc index là ra đúng thứ tự, không cần Sort.
+// id DESC là khóa phụ: hai đơn trùng created_at vẫn có thứ
 // tự cố định, nên phân trang không lặp và không sót đơn.
 // ponytail: OFFSET lớn thì chậm dần (DB vẫn đọc qua các dòng bị bỏ). Cần thì đổi sang
 // keyset: WHERE (created_at, id) < ($1, $2).
 // ::bigint: không ép thì sqlc sinh tham số int32; offset lớn hơn ~2,1 tỷ (handler cho phép
 // tới MaxInt) bị tràn thành số âm → Postgres báo lỗi → API trả 500 thay vì [].
 func (q *Queries) ListOrders(ctx context.Context, arg ListOrdersParams) ([]Order, error) {
-	rows, err := q.db.Query(ctx, listOrders, arg.Offset, arg.Limit)
+	rows, err := q.db.Query(ctx, listOrders, arg.UserID, arg.Offset, arg.Limit)
 	if err != nil {
 		return nil, err
 	}
@@ -188,20 +207,23 @@ func (q *Queries) ListOrders(ctx context.Context, arg ListOrdersParams) ([]Order
 
 const updateOrderStatus = `-- name: UpdateOrderStatus :one
 UPDATE orders
-SET status = $2, updated_at = now()
-WHERE id = $1
+SET status = $1, updated_at = now()
+WHERE id = $2 AND user_id = $3
 RETURNING id, user_id, status, total, created_at, updated_at
 `
 
 type UpdateOrderStatusParams struct {
-	ID     int64
 	Status string
+	ID     int64
+	UserID int64
 }
 
 // Ghi trạng thái mới, cập nhật updated_at và trả lại cả dòng.
 // Luật chuyển trạng thái KHÔNG nằm ở đây: repository kiểm tra CanTransition trước khi gọi.
+// Vẫn lọc user_id dù GetOrderStatusForUpdate đã lọc: lỡ ai gọi câu này một mình thì cũng
+// không sửa được đơn của người khác.
 func (q *Queries) UpdateOrderStatus(ctx context.Context, arg UpdateOrderStatusParams) (Order, error) {
-	row := q.db.QueryRow(ctx, updateOrderStatus, arg.ID, arg.Status)
+	row := q.db.QueryRow(ctx, updateOrderStatus, arg.Status, arg.ID, arg.UserID)
 	var i Order
 	err := row.Scan(
 		&i.ID,

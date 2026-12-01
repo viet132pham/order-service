@@ -1,7 +1,8 @@
 // Package main là điểm vào (entrypoint) của HTTP API server.
 //
 // main.go chỉ làm việc "lắp ráp" (wiring): đọc cấu hình, mở pool Postgres, tạo repository,
-// handler, router rồi chạy server. Logic nghiệp vụ nằm trong internal/, không viết ở đây.
+// TokenManager, router rồi chạy server tới khi nhận tín hiệu tắt (graceful shutdown).
+// Logic nghiệp vụ nằm trong internal/, không viết ở đây.
 package main
 
 import (
@@ -11,12 +12,16 @@ import (
 	"log/slog"
 	"net/http"
 	"os"
+	"os/signal"
+	"syscall"
 	"time"
 
 	"github.com/go-chi/chi/v5"
 	"github.com/go-chi/chi/v5/middleware"
 	"github.com/jackc/pgx/v5/pgxpool"
 
+	"github.com/viet132pham/order-service/internal/auth"
+	"github.com/viet132pham/order-service/internal/config"
 	"github.com/viet132pham/order-service/internal/handler"
 	"github.com/viet132pham/order-service/internal/repository"
 )
@@ -30,6 +35,10 @@ const (
 	statementTimeout = 5 * time.Second  // Postgres tự hủy câu SQL chạy quá mốc này
 	writeTimeout     = 10 * time.Second // phải > statementTimeout (xem trên)
 	pingTimeout      = 5 * time.Second  // chờ DB lúc khởi động tối đa bao lâu
+	// shutdownTimeout: lúc tắt, chờ request đang chạy xong tối đa bao lâu. Nên ≥ writeTimeout
+	// (request lâu nhất) để request hợp lệ không bị cắt ngang. Docker mặc định đợi 10s sau
+	// SIGTERM rồi mới SIGKILL, nên không đặt dài hơn.
+	shutdownTimeout = 10 * time.Second
 )
 
 // main chỉ gọi run và chuyển lỗi thành mã thoát 1.
@@ -42,27 +51,36 @@ func main() {
 	}
 }
 
-// run dựng server và chạy tới khi bị tắt (Ctrl+C) hoặc gặp lỗi.
-// Chưa có graceful shutdown (chờ request đang chạy xong rồi mới tắt): để Stage 3.
+// run dựng server, chạy tới khi nhận SIGINT (Ctrl+C) / SIGTERM (docker stop, kill) rồi tắt êm.
+//
+// Graceful shutdown (tắt êm): ngừng nhận request mới, đợi request đang chạy xong (tối đa
+// shutdownTimeout), rồi mới đóng pool DB. Thứ tự server TRƯỚC, DB SAU: đóng DB trước thì
+// request đang chạy dở gặp lỗi "pool closed" → 500.
+// Không có bước này thì `docker stop` / deploy bản mới cắt ngang request đang xử lý.
 func run() error {
-	// DATABASE_URL BẮT BUỘC. Không lùi về in-memory: lùi âm thầm thì dữ liệu mất khi tắt
-	// server mà không ai biết. Thiếu cấu hình thì dừng ngay, báo rõ.
-	// KHÔNG log giá trị DATABASE_URL: nó chứa mật khẩu DB.
-	dbURL := os.Getenv("DATABASE_URL")
-	if dbURL == "" {
-		return errors.New("thiếu biến môi trường DATABASE_URL (xem .env.example)")
+	// config.Load kiểm tra DATABASE_URL, JWT_SECRET (bắt buộc) và báo hết lỗi một lần.
+	// KHÔNG log cfg: chứa mật khẩu DB và JWT secret.
+	cfg, err := config.Load()
+	if err != nil {
+		return fmt.Errorf("cấu hình không hợp lệ (xem .env.example):\n%w", err)
 	}
 
-	pool, err := newPool(dbURL)
+	// ctx bị hủy (Done) khi nhận SIGINT hoặc SIGTERM. Gọi stop() để trả lại hành vi mặc
+	// định: nhấn Ctrl+C lần hai thì thoát ngay, không chờ nữa.
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+
+	pool, err := newPool(cfg.DatabaseURL)
 	if err != nil {
 		return err
 	}
-	defer pool.Close() // đóng mọi kết nối khi run() kết thúc
+	// Đóng pool cả khi run() trả lỗi giữa chừng. Đường tắt bình thường gọi pool.Close()
+	// trước rồi; Close gọi hai lần vẫn an toàn (bên trong dùng sync.Once).
+	defer pool.Close()
 
-	// Stage 2: đổi MemoryRepository → PostgresRepository. Handler không đổi dòng nào
-	// vì chỉ phụ thuộc interface repository.OrderRepository.
+	// PostgresRepository cài cả OrderRepository lẫn UserRepository nên truyền cho cả hai.
 	repo := repository.NewPostgresRepository(pool)
-	orders := handler.NewOrderHandler(repo)
+	tokens := auth.NewTokenManager(cfg.JWTSecret)
 
 	r := chi.NewRouter()
 	// Thứ tự middleware quan trọng:
@@ -71,17 +89,12 @@ func run() error {
 	//  3. Recoverer bắt panic để một request lỗi không làm sập cả server; đặt SAU Logger
 	//     để request bị panic vẫn được log.
 	r.Use(middleware.RequestID, middleware.Logger, middleware.Recoverer)
-	// Routes() đã ghi đường dẫn đầy đủ "/orders...", nên mount ở "/". Mount ở "/" còn
-	// giúp route lạ (vd /abc) đi vào NotFound JSON của handler thay vì 404 dạng text.
-	r.Mount("/", orders.Routes())
-
-	port := os.Getenv("PORT")
-	if port == "" {
-		port = "8080"
-	}
+	// NewRouter đã ghi đường dẫn đầy đủ ("/auth/...", "/orders..."), nên mount ở "/". Mount ở
+	// "/" còn giúp route lạ (vd /abc) đi vào NotFound JSON của handler thay vì 404 dạng text.
+	r.Mount("/", handler.NewRouter(repo, repo, tokens))
 
 	srv := &http.Server{
-		Addr:    ":" + port,
+		Addr:    ":" + cfg.Port,
 		Handler: r,
 		// ReadHeaderTimeout chống Slowloris: kẻ tấn công mở rất nhiều kết nối và gửi
 		// header cực chậm để giữ chỗ mãi. Quá 5 giây chưa gửi xong header thì cắt.
@@ -94,13 +107,40 @@ func run() error {
 		IdleTimeout:  60 * time.Second,
 	}
 
-	slog.Info("api starting", "addr", srv.Addr)
-	// ListenAndServe chặn (block) tại đây cho tới khi server dừng. Nó luôn trả về lỗi;
-	// ErrServerClosed là dừng bình thường (sẽ dùng ở Stage 3), lỗi khác (vd cổng đã bị
-	// chiếm: "address already in use") thì trả về để main thoát với mã 1.
-	if err := srv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
+	// ListenAndServe chặn (block) tới khi server dừng, nên chạy trong goroutine riêng; goroutine
+	// chính đứng chờ tín hiệu tắt. Kênh có buffer 1 để goroutine gửi lỗi xong là thoát được,
+	// kể cả khi không còn ai đọc (không rò goroutine).
+	serveErr := make(chan error, 1)
+	go func() {
+		slog.Info("api starting", "addr", srv.Addr)
+		serveErr <- srv.ListenAndServe()
+	}()
+
+	select {
+	case err := <-serveErr:
+		// Server dừng khi CHƯA gọi Shutdown → lỗi thật (vd cổng đã bị chiếm:
+		// "address already in use"). Trả về để main thoát với mã 1.
+		return fmt.Errorf("http server: %w", err)
+	case <-ctx.Done():
+	}
+	stop() // từ đây Ctrl+C lần hai sẽ giết tiến trình ngay
+	slog.Info("shutdown signal received, waiting for in-flight requests", "timeout", shutdownTimeout)
+
+	// Shutdown: đóng listener (không nhận kết nối mới), đóng kết nối rảnh, chờ request đang
+	// chạy xong. Dùng context MỚI (không dùng ctx đã bị hủy, nếu không Shutdown trả về ngay).
+	shutdownCtx, cancel := context.WithTimeout(context.Background(), shutdownTimeout)
+	defer cancel()
+	if err := srv.Shutdown(shutdownCtx); err != nil {
+		// Hết 10s mà còn request chưa xong → context.DeadlineExceeded, thoát mã 1.
+		return fmt.Errorf("http shutdown: %w", err)
+	}
+	// Sau Shutdown, ListenAndServe trả http.ErrServerClosed: dừng bình thường, không phải lỗi.
+	if err := <-serveErr; !errors.Is(err, http.ErrServerClosed) {
 		return fmt.Errorf("http server: %w", err)
 	}
+
+	pool.Close() // server đã xong hết request, giờ mới đóng DB
+	slog.Info("shutdown complete")
 	return nil
 }
 

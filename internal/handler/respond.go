@@ -17,6 +17,10 @@ const (
 	codeInvalidTransition = "INVALID_TRANSITION" // sai luật chuyển trạng thái → 409
 	codeMethodNotAllowed  = "METHOD_NOT_ALLOWED" // đúng đường dẫn nhưng sai method → 405
 	codeInternal          = "INTERNAL"           // lỗi phía server → 500
+
+	codeUnauthorized       = "UNAUTHORIZED"        // thiếu/sai/hết hạn Bearer token → 401
+	codeInvalidCredentials = "INVALID_CREDENTIALS" // login sai email HOẶC mật khẩu (cùng mã) → 401
+	codeEmailTaken         = "EMAIL_TAKEN"         // đăng ký email đã có → 409
 )
 
 // internalErrorMsg là câu DUY NHẤT trả cho client khi lỗi 500 (theo bảng CHỐT).
