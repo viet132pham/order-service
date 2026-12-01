@@ -1243,3 +1243,10 @@ Kiểm tra trên bản gộp main + 2 nhánh, dùng Postgres + Redis của compo
 - Test "lần 11 bị chặn" có thể fail nếu chạy đúng lúc chuyển phút (fixed window). Chạy lại là qua.
 - Không retry lệnh Redis, nên sau khi Redis khởi động lại, request đầu có thể gặp kết nối chết. Request đó vẫn fail-open và có log warn.
 - Image `redis:7-alpine` tự khai báo `VOLUME /data`, nên Docker tạo một anonymous volume (volume không tên) rỗng. Muốn bỏ thì thêm `tmpfs: /data` ở task devops sau.
+
+## Review T-501 (worker-backend, c62ec78) — APPROVE, ĐÃ MERGE
+- gofmt, go vet sạch; `go test -race ./...` xanh trên bản gộp. Worker đã chạy `make test-integration` xanh và smoke với api trên máy.
+- `/healthz` nằm ngoài `requireAuth` và rate limit; test dùng limiter từ chối mọi request + không token, nên nếu sau này ai lỡ gắn middleware vào thì test fail. Tốt.
+- `-healthcheck` rẽ nhánh trước `config.Load`; worker thử với `env -i` (không có biến nào) vẫn exit 0. Đúng ý: healthcheck trong container không cần secret.
+- Ping có timeout 1s, không kiểm Redis, body 503 không lộ lỗi driver: đúng spec.
+- Chấp nhận: mỗi 5s có một dòng log của `middleware.Logger` cho `/healthz`. Tách router chỉ để bớt log là chưa đáng.
