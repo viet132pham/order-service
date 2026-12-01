@@ -102,3 +102,49 @@
 
 ### Dừng ở đây
 Đã làm xong Stage 3 và Stage 4 như được giao. KHÔNG làm Stage 5.
+
+## Stage 5: Docker hoá toàn bộ (tag `stage-5`)
+
+### Đã làm
+- **T-501 (backend):**
+  - `GET /healthz`: ping Postgres với timeout 1s. Được thì trả 200 `{"status":"ok"}`, lỗi thì trả 503 `UNAVAILABLE`. Không cần token, không bị rate limit.
+  - Cờ `api -healthcheck`, dùng cho healthcheck của Docker.
+- **T-502 (devops):**
+  - Dockerfile multi-stage: build bằng `golang:1.24-alpine`, chạy bằng `distroless/static-debian12:nonroot`.
+  - `.dockerignore` loại `.env` và `.git`.
+  - Compose thêm 2 service:
+    - `migrate` (`migrate/migrate:v4.19.1`): chạy `up` khi postgres healthy rồi thoát.
+    - `api`: chỉ khởi động khi migrate thành công và redis healthy, có healthcheck, cổng `127.0.0.1:${API_PORT:-8080}`.
+  - Makefile thêm `docker-build`, `up`, `down` (giữ volume), `logs`. README có mục "Chạy bằng Docker".
+- **Chưa làm (cố ý):** RabbitMQ và container `worker`, để Stage 6.
+
+### Kết quả kiểm tra
+
+| Kiểm tra | Kết quả |
+|---|---|
+| `gofmt -l .` / `go vet ./...` | sạch |
+| `go test -race ./...` | xanh |
+| `make test-integration` | xanh |
+| `docker compose build api` | qua; image 15.3MB, không shell, user 65532, không có `.env` |
+| `API_PORT=8082 docker compose up -d --wait` | postgres, redis, api healthy; migrate `Exited (0)` |
+| container postgres | giữ nguyên ID, dữ liệu dev còn |
+| `BASE_URL=http://localhost:8082 make smoke` (api trong container) | PASS 13/13, chạy 2 lần |
+| log api | không chứa password/secret |
+
+### Việt cần biết
+- **Lỗi trong quá trình:** không bước nào fail. Không chạy lệnh xóa dữ liệu nào.
+- **Đang chạy:** container `order-service-api-1` (cổng 127.0.0.1:8082), postgres và redis. Muốn tắt mà giữ dữ liệu thì chạy `make down` (không có `-v`).
+- **`.env`:** lead đã tạo `.env` cho worktree `order-service` từ `.env.example` (giá trị dev, không commit). `.env` của os-devops đã cũ, nên chạy lại `cp .env.example .env` ở đó.
+- **Chỉ chạy `docker compose up` từ worktree `order-service`.** Chạy từ os-backend hay os-devops thì compose tạo lại container postgres, vì bind mount `./scripts/db-init` có đường dẫn khác. Dữ liệu vẫn còn (volume giữ nguyên) nhưng DB bị gián đoạn.
+- **Cổng 8080:** vẫn bị một tiến trình khác chiếm, nên dùng `API_PORT=8082`.
+
+### File Việt nên đọc (theo thứ tự)
+1. `Dockerfile`: hai stage, vì sao chia lớp như vậy.
+2. `docker-compose.yml`: service `migrate`, `api`, `depends_on` với các condition.
+3. `internal/handler/health.go`: `/healthz`, vì sao không kiểm Redis.
+4. `cmd/api/main.go`: cờ `-healthcheck` (hàm `checkHealth`).
+5. `.dockerignore`, `Makefile` (target `up`/`down`/`logs`).
+6. `INTERVIEW.md`, phần Stage 5.
+
+### Dừng ở đây
+Đã xong Stage 5. KHÔNG làm Stage 6.

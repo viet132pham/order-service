@@ -45,3 +45,34 @@ Mỗi IP có một bộ đếm cho từng khung 60s: `INCR` + `EXPIRE` trong m�
 Nhược điểm: quanh ranh giới hai khung có thể lọt tới 2× giới hạn (10 request cuối phút này + 10 request đầu phút sau). Sliding window khắc phục được, đổi lại phức tạp hơn.
 
 `X-Forwarded-For` do client tự gửi, nên mỗi request giả một IP là vượt giới hạn. Chỉ tin header này khi đứng sau reverse proxy của mình và proxy ghi đè header (Stage 8).
+
+## Stage 5: Docker hoá
+
+**1. Dockerfile multi-stage là gì? Vì sao image chạy dùng distroless và user không phải root?**
+
+Stage build dùng `golang:1.24-alpine` (vài trăm MB: compiler, module) để build ra một binary tĩnh (`CGO_ENABLED=0`). Stage chạy chỉ copy binary đó sang `distroless/static:nonroot`. Image cuối 15MB, không có compiler, shell hay package manager.
+
+Lợi ích:
+- Pull và deploy nhanh hơn.
+- Ít phần mềm thì ít lỗ hổng phải vá.
+- Kẻ tấn công chiếm được process cũng không có shell để chạy lệnh.
+
+Chạy bằng uid 65532 thay vì root: thoát được khỏi container thì quyền trên máy chủ cũng thấp hơn.
+
+Thứ tự `COPY go.mod go.sum` → `go mod download` → `COPY . .` để tận dụng cache của Docker: sửa code thì không phải tải lại module.
+
+**2. Image distroless không có curl. Healthcheck của container làm thế nào? `/healthz` nên kiểm những gì?**
+
+Chạy chính binary: `["CMD", "/api", "-healthcheck"]`. Chế độ này gọi `GET http://127.0.0.1:8080/healthz` rồi exit 0 hoặc 1, và rẽ nhánh TRƯỚC khi đọc config, nên không cần secret.
+
+`/healthz` chỉ ping Postgres, vì không có Postgres thì api không phục vụ được. KHÔNG kiểm Redis: Redis sập thì api vẫn chạy (fail-open). Nếu kiểm Redis, Redis sập sẽ đánh dấu api unhealthy, và orchestrator khởi động lại api vô ích.
+
+Quy tắc: healthcheck chỉ kiểm những thứ mà thiếu chúng thì service thật sự hỏng.
+
+**3. Vì sao migration chạy bằng một service riêng, và vì sao trong container phải dùng host `postgres` chứ không phải `localhost`?**
+
+Service `migrate` (image `migrate/migrate` ghim phiên bản) chạy `up` một lần rồi thoát. Api có `depends_on: migrate: condition: service_completed_successfully`, nên migration lỗi thì api không khởi động. Đây là điều mong muốn: code mới chạy trên schema cũ còn tệ hơn.
+
+Tách riêng như vậy thì api không cần quyền DDL, và khi scale nhiều bản api, các bản không tranh nhau chạy migration.
+
+Mỗi container có network riêng, nên `localhost` trong container api là chính container api. Compose tạo DNS nội bộ theo tên service, vì vậy api gọi `postgres:5432` và `redis:6379`.

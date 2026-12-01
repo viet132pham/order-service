@@ -1013,7 +1013,7 @@ Thiết kế chung cho Stage 5 (lead quyết, worker làm theo):
 - worker-backend: `internal/handler/**`, `cmd/api/main.go`
 - worker-devops: `Dockerfile`, `.dockerignore`, `docker-compose.yml`, `.env.example`, `Makefile`, `README.md`, `scripts/`
 
-## T-501 | Stage 5 | assignee: worker-backend | status: review
+## T-501 | Stage 5 | assignee: worker-backend | status: done
 **Goal**
 - `GET /healthz` theo mục "Healthcheck của api". Handler phụ thuộc một interface nhỏ khai báo trong package handler (`type pinger interface { Ping(context.Context) error }`); `*pgxpool.Pool` thỏa interface này.
 - Cờ `-healthcheck` trong `cmd/api/main.go` (dùng `flag` của thư viện chuẩn).
