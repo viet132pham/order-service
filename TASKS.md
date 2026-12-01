@@ -157,22 +157,22 @@ Giải thích trong chú thích: vì sao cần interface (Stage 2 thay bằng Po
 **Done khi**
 - Test bao: tạo rồi lấy lại, lấy id không tồn tại → `ErrNotFound`, List phân trang đúng, UpdateStatus đúng/sai luật chuyển.
 - `go test -race ./internal/repository/` xanh.
-**Review note** (worker-backend):
+**Review note** (worker-backend, cập nhật theo "Định dạng response (CHỐT)"):
 Luồng chạy:
-1. `order.go`: kiểu `Status` + 4 hằng số, bảng `transitions` (from → danh sách to), `CanTransition` tra bảng; `Status.Valid()` để handler phân biệt 400 (trạng thái lạ) với 409 (sai luật).
-2. `OrderRepository` có `context.Context` ở mọi hàm (Postgres ở Stage 2 cần ctx để hủy query) → đổi sang Postgres không phải sửa chữ ký hàm.
-3. `Create`: `Lock` → `lastID++` → gán ID, `CreatedAt`, `UpdatedAt` (UTC) → lưu bản sao. Repo KHÔNG tính `Total`, KHÔNG đặt `Status` (handler làm ở T-103).
-4. `GetByID`: `RLock` → tra map → không có thì `ErrNotFound`.
-5. `List`: `RLock` → duyệt ID từ `offset+1` tới tối đa `limit` đơn, thứ tự ID tăng dần; luôn trả `[]` chứ không phải `nil` (để JSON ra `[]`, không ra `null`).
-6. `UpdateStatus`: đọc + kiểm tra luật + ghi trong CÙNG một `Lock`; sai luật → lỗi bọc `ErrInvalidTransition` (dùng `errors.Is`).
-7. Thêm ngoài mô tả task: `ErrInvalidTransition` (cần cho test "sai luật chuyển" và để handler trả 409), `Status.Valid()`, json tag trên struct (T-103 không được sửa repository nên phải có sẵn).
-Đã kiểm tra: `go vet ./...` sạch, `gofmt -l .` sạch, `go test -race ./...` xanh (8 test, gồm test 16 cặp trạng thái và test 50 goroutine song song).
-Cần lead quyết: List sắp ID tăng dần (cũ trước). Muốn mới nhất trước thì báo, Stage 2 SQL phải khớp.
+1. `order.go`: kiểu `Status` + 4 hằng số, bảng `transitions`, `CanTransition` tra bảng; `Status.Valid()` để handler phân biệt 400 (trạng thái lạ) với 409 (sai luật).
+2. `OrderRepository` có `context.Context` ở mọi hàm (Postgres Stage 2 cần ctx để hủy query) → đổi sang Postgres không phải sửa chữ ký hàm.
+3. `Create`: `Lock` → `lastID++` → gán ID, `CreatedAt`, `UpdatedAt` → lưu bản sao. Repo KHÔNG tính `Total`, KHÔNG đặt `Status` (handler làm).
+4. Thời gian lấy qua `now()`: UTC (JSON ra `...Z`, RFC 3339) và cắt tới micro giây (bằng độ chính xác của Postgres, để format không đổi ở Stage 2).
+5. `GetByID`: `RLock` → tra map → không có thì `ErrNotFound`.
+6. `List`: `RLock` → duyệt ID từ `offset+1`, tối đa `limit` đơn, ID tăng dần (khớp bảng CHỐT); luôn trả `[]`, không trả `nil`.
+7. `UpdateStatus`: đọc + kiểm tra luật + ghi trong CÙNG một `Lock`; sai luật (kể cả chuyển sang chính nó) → lỗi bọc `ErrInvalidTransition`, câu lỗi dạng `paid to paid` (không dùng `->` vì JSON mã hóa `>` thành `\u003e`).
+8. Thêm ngoài mô tả task: `ErrInvalidTransition`, `Status.Valid()`, json tag (T-103 không được sửa repository).
+Đã kiểm tra: `go vet ./...`, `gofmt -l .` sạch; `go test -race ./...` xanh (8 test, gồm 16 cặp trạng thái và 50 goroutine song song).
 
 3 chỗ dễ sai nhất:
-1. Trả/lưu thẳng `Order` có slice `Items`: slice dùng chung mảng bên dưới → caller sửa là repo đổi theo, không qua mutex → data race. Đã sao chép bằng `cloneOrder` (có test `TestCreateCopiesItems`).
-2. Tách đọc và ghi của `UpdateStatus` ra hai lần khóa → hai request song song cùng thấy `pending` và cùng ghi đè. Phải giữ một `Lock` cho cả ba bước.
-3. `List` dựa vào việc ID liền nhau (repo không có Delete). Nếu sau này thêm Delete phải đổi sang gom key rồi sort, không được duyệt map (map của Go không có thứ tự, mỗi lần duyệt ra một kiểu).
+1. Lưu/trả thẳng `Order` có slice `Items`: slice dùng chung mảng bên dưới → caller sửa là repo đổi theo, không qua mutex → data race. Đã sao chép bằng `cloneOrder` (test `TestCreateCopiesItems`).
+2. Tách đọc và ghi của `UpdateStatus` ra hai lần khóa → hai request song song cùng thấy `pending` rồi cùng ghi. Phải giữ một `Lock` cho cả ba bước.
+3. `List` dựa vào việc ID liền nhau (không có Delete). Thêm Delete thì phải gom key rồi sort; không duyệt map (map Go không có thứ tự).
 
 ## T-102 | Stage 1 | assignee: worker-backend | status: review
 **Goal**
@@ -182,22 +182,22 @@ Helper trả JSON trong `internal/handler`: `writeJSON(w, status, v)` và `write
 **File KHÔNG được sửa**: `internal/repository/**`, `cmd/**`, `Makefile`, `README.md`, `TASKS.md`
 **Phụ thuộc**: không (làm song song với T-101 được).
 **Done khi**: test kiểm tra đúng status code, header `Content-Type: application/json`, body đúng format.
-**Review note** (worker-backend):
+**Review note** (worker-backend, cập nhật theo "Định dạng response (CHỐT)"):
 Luồng chạy:
-1. Handler (T-103) gọi `writeJSON(w, 201, order)` hoặc `writeError(w, 404, codeNotFound, "...")`.
-2. `writeError` chỉ gói `msg` + `code` vào struct `errorResponse` rồi gọi `writeJSON` → mọi lỗi cùng một format `{"error","code"}`.
-3. `writeJSON` gọi `json.Marshal(v)` TRƯỚC, chưa gửi gì cho client.
-4. Marshal lỗi → ghi log, gửi 500 + body cố định `{"error":"internal server error","code":"INTERNAL"}`.
-5. Marshal được → `Header().Set("Content-Type", "application/json")` → `WriteHeader(status)` → `Write(body)`.
-6. Hằng số mã lỗi `codeValidation`, `codeNotFound`, `codeInvalidTransition`, `codeInternal` đặt sẵn ở `respond.go` để T-103 dùng, tránh gõ sai chuỗi.
-Đã kiểm tra: `go vet ./...` sạch, `gofmt -l .` sạch, `go test -race ./...` xanh (3 test: JSON thường, 4 loại lỗi, dữ liệu không mã hóa được → 500).
+1. Handler gọi `writeJSON(w, status, v)` cho thành công, `writeError(w, status, code, msg)` cho lỗi 400/404/405/409, `writeInternalError(w, r, err)` cho lỗi 500.
+2. `writeError` gói `msg` + `code` vào `errorResponse` → body luôn đúng 2 field `{"error","code"}`.
+3. `writeJSON` gọi `json.Marshal(v)` TRƯỚC; lỗi thì log và trả 500 body cố định `{"error":"internal error","code":"INTERNAL"}`.
+4. Marshal được → `Content-Type: application/json` → `WriteHeader(status)` → `Write(body)`.
+5. `writeInternalError` ghi chi tiết lỗi + method + path + `request_id` vào log, client chỉ nhận `"internal error"` (đúng bảng CHỐT).
+6. Hằng mã lỗi: `VALIDATION_ERROR`, `NOT_FOUND`, `INVALID_TRANSITION`, `METHOD_NOT_ALLOWED` (mới thêm), `INTERNAL`.
+Đã kiểm tra: `go vet ./...`, `gofmt -l .` sạch; `go test -race ./...` xanh (4 test: JSON thường, 5 loại lỗi, dữ liệu không mã hóa được → 500, lỗi 500 không lộ chi tiết).
 
 3 chỗ dễ sai nhất:
-1. Gọi `Header().Set` SAU `WriteHeader`/`Write` → header bị bỏ qua, client nhận `text/plain`. Thứ tự phải là Set header → WriteHeader → Write.
-2. Dùng `json.NewEncoder(w).Encode(v)` sau khi đã `WriteHeader(200)`: nếu mã hóa lỗi thì status 200 đã đi mất, client nhận 200 với body hỏng. Vì vậy Marshal trước.
-3. Đưa lỗi nội bộ (`err.Error()` từ DB, stack trace) vào `msg` → lộ thông tin cho client. Lỗi 500 chỉ nên trả câu chung, chi tiết ghi vào log.
+1. `Header().Set` SAU `WriteHeader`/`Write` → header bị bỏ qua, client nhận `text/plain`.
+2. Encode thẳng ra `w` sau `WriteHeader(200)`: mã hóa lỗi thì 200 đã gửi đi, client nhận 200 kèm body hỏng. Vì vậy Marshal trước.
+3. Trả `err.Error()` của lỗi nội bộ cho client → lộ IP DB, câu SQL. Mọi lỗi 500 phải đi qua `writeInternalError`.
 
-## T-103 | Stage 1 | assignee: worker-backend | status: todo
+## T-103 | Stage 1 | assignee: worker-backend | status: review
 **Goal**
 Handler cho 4 endpoint, nhận `repository.OrderRepository` qua struct (dependency injection), có hàm `Routes()` trả `chi.Router`:
 - `POST /orders` → 201. Validate: `user_id > 0`, có ít nhất 1 item, `quantity > 0`, `price >= 0`. Server tự tính `total`, status mặc định `pending`.
@@ -210,9 +210,24 @@ Handler cho 4 endpoint, nhận `repository.OrderRepository` qua struct (dependen
 **File KHÔNG được sửa**: `internal/repository/**`, `internal/handler/respond.go`, `cmd/**`, `Makefile`, `README.md`, `TASKS.md`
 **Phụ thuộc**: T-101, T-102.
 **Done khi**: test bằng `httptest` (table-driven) bao mọi status code liệt kê ở trên; `go test -race ./...` xanh.
-**Review note**: (lead ghi)
+**Review note** (worker-backend):
+Luồng chạy:
+1. `NewOrderHandler(repo)` nhận `OrderRepository` từ ngoài (dependency injection); `Routes()` tạo chi router, gán `NotFound` (404 `NOT_FOUND`) và `MethodNotAllowed` (405 `METHOD_NOT_ALLOWED`) trả JSON, rồi đăng ký 4 route với đường dẫn đầy đủ `/orders...`.
+2. `POST /orders`: `decodeJSON` (giới hạn 1MB bằng `MaxBytesReader`, `DisallowUnknownFields`, chặn dữ liệu thừa sau object) → `validateCreate` (user_id > 0, ≥ 1 item, quantity > 0, price ≥ 0, chống tràn int64) → tính total → `repo.Create` với status `pending` → 201 + object order.
+3. `GET /orders/{id}`: `parseID` chỉ nhận số nguyên dương (sai → 400) → `repo.GetByID` → `ErrNotFound` → 404, khác → 200.
+4. `GET /orders`: `limit` mặc định 20, phải 1..100; `offset` mặc định 0, phải ≥ 0; sai → 400. Trả `{"data","limit","offset"}`; `data` nil thì đổi thành `[]`.
+5. `PATCH /orders/{id}/status`: kiểm tra id → body → `Status.Valid()` (400) → `repo.UpdateStatus`: `ErrNotFound` → 404, `ErrInvalidTransition` → 409, khác → 500.
+6. Mọi lỗi không lường trước đi qua `writeInternalError` → 500 `"internal error"`, chi tiết vào log.
+7. Thêm `go.mod`/`go.sum` (chi v5.5.0) trong task này vì handler cần chi để biên dịch; `go.mod` thuộc vùng của worker-backend.
+Đã kiểm tra: `go vet ./...`, `gofmt -l .` sạch; `go test -race ./...` xanh. `TestOrderAPI` table-driven 47 case bao mọi dòng của bảng CHỐT, mỗi case kiểm tra status, `Content-Type`, body lỗi đúng 2 field; 500 dùng repo giả luôn lỗi và kiểm tra không lộ chi tiết. Đã thử: tăng giới hạn body lên 2MB thì case "body > 1MB" fail → test có tác dụng thật.
+Ngoài bảng: không kiểm tra `product_id > 0` (bảng không yêu cầu). Cần thì lead thêm vào bảng.
 
-## T-104 | Stage 1 | assignee: worker-backend | status: todo
+3 chỗ dễ sai nhất:
+1. `json.Decoder.Decode` chỉ đọc object đầu: `{...}{...}` vẫn qua nếu không Decode thêm lần nữa và đòi `io.EOF`.
+2. `price * quantity` tràn int64 → total âm. Phải kiểm tra `quantity <= (MaxInt64 - total) / price` TRƯỚC khi nhân.
+3. Phân biệt 400 và 409 ở PATCH: kiểm tra `Status.Valid()` trước khi gọi repo, nếu không `"done"` sẽ ra 409 thay vì 400.
+
+## T-104 | Stage 1 | assignee: worker-backend | status: review
 **Goal**
 Nối mọi thứ trong `cmd/api/main.go`: tạo repo in-memory, handler, chi router với middleware RequestID + Logger + Recoverer, đọc cổng từ biến môi trường `PORT` (mặc định `8080`), `http.Server` có `ReadHeaderTimeout` (chống Slowloris). Graceful shutdown để Stage 3.
 
@@ -220,7 +235,20 @@ Nối mọi thứ trong `cmd/api/main.go`: tạo repo in-memory, handler, chi ro
 **File KHÔNG được sửa**: `internal/**`, `Makefile`, `README.md`, `TASKS.md`
 **Phụ thuộc**: T-103.
 **Done khi**: `make run` rồi `curl` được cả 4 endpoint.
-**Review note**: (lead ghi)
+**Review note** (worker-backend):
+Luồng chạy:
+1. Tạo `MemoryRepository` → `NewOrderHandler(repo)` (Stage 2 chỉ đổi dòng tạo repo).
+2. chi router dùng middleware theo thứ tự `RequestID` → `Logger` → `Recoverer` (Recoverer sau Logger để request panic vẫn được log).
+3. `r.Mount("/", orders.Routes())`: mount ở `/` để mọi đường dẫn lạ (`/`, `/abc`) cũng vào NotFound JSON của handler.
+4. Cổng đọc từ `PORT`, mặc định `8080`.
+5. `http.Server` có `ReadHeaderTimeout: 5s` (chống Slowloris). Thêm ngoài task: `ReadTimeout`/`WriteTimeout` 10s, `IdleTimeout` 60s, vì ReadHeaderTimeout không chặn được việc gửi body chậm.
+6. `ListenAndServe` chặn tới khi dừng; lỗi khác `ErrServerClosed` (vd cổng bị chiếm) → log + `exit 1`. Graceful shutdown để Stage 3.
+Đã kiểm tra: build và chạy với `PORT=18080`, `curl` cả 4 endpoint: POST 201, GET 200/404/400, list 200 (offset vượt quá → `"data":[]`), limit=101 → 400, PATCH 200/409/400, `/nope` và `/` → 404 JSON, `DELETE /orders` → 405 JSON. Log của chi Logger có request id.
+
+3 chỗ dễ sai nhất:
+1. Gọi `r.Use(...)` SAU khi đăng ký route → chi panic. Middleware phải khai báo trước `Mount`.
+2. Mount handler ở `/orders` mà Routes() đã có `/orders` → đường dẫn thành `/orders/orders`; đồng thời route lạ rơi về 404 text mặc định của chi.
+3. Panic bị `Recoverer` trả 500 dạng text, không phải JSON (ngoại lệ đã ghi trong bảng CHỐT, xem lại ở Stage 7b).
 
 ## T-105 | Stage 1 | assignee: worker-devops | status: todo
 **Goal**
