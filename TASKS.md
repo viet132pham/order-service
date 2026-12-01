@@ -135,7 +135,7 @@ Cần lead quyết: List sắp ID tăng dần (cũ trước). Muốn mới nhấ
 2. Tách đọc và ghi của `UpdateStatus` ra hai lần khóa → hai request song song cùng thấy `pending` và cùng ghi đè. Phải giữ một `Lock` cho cả ba bước.
 3. `List` dựa vào việc ID liền nhau (repo không có Delete). Nếu sau này thêm Delete phải đổi sang gom key rồi sort, không được duyệt map (map của Go không có thứ tự, mỗi lần duyệt ra một kiểu).
 
-## T-102 | Stage 1 | assignee: worker-backend | status: todo
+## T-102 | Stage 1 | assignee: worker-backend | status: review
 **Goal**
 Helper trả JSON trong `internal/handler`: `writeJSON(w, status, v)` và `writeError(w, status, code, msg)` theo format lỗi thống nhất ở trên.
 
@@ -143,7 +143,20 @@ Helper trả JSON trong `internal/handler`: `writeJSON(w, status, v)` và `write
 **File KHÔNG được sửa**: `internal/repository/**`, `cmd/**`, `Makefile`, `README.md`, `TASKS.md`
 **Phụ thuộc**: không (làm song song với T-101 được).
 **Done khi**: test kiểm tra đúng status code, header `Content-Type: application/json`, body đúng format.
-**Review note**: (lead ghi)
+**Review note** (worker-backend):
+Luồng chạy:
+1. Handler (T-103) gọi `writeJSON(w, 201, order)` hoặc `writeError(w, 404, codeNotFound, "...")`.
+2. `writeError` chỉ gói `msg` + `code` vào struct `errorResponse` rồi gọi `writeJSON` → mọi lỗi cùng một format `{"error","code"}`.
+3. `writeJSON` gọi `json.Marshal(v)` TRƯỚC, chưa gửi gì cho client.
+4. Marshal lỗi → ghi log, gửi 500 + body cố định `{"error":"internal server error","code":"INTERNAL"}`.
+5. Marshal được → `Header().Set("Content-Type", "application/json")` → `WriteHeader(status)` → `Write(body)`.
+6. Hằng số mã lỗi `codeValidation`, `codeNotFound`, `codeInvalidTransition`, `codeInternal` đặt sẵn ở `respond.go` để T-103 dùng, tránh gõ sai chuỗi.
+Đã kiểm tra: `go vet ./...` sạch, `gofmt -l .` sạch, `go test -race ./...` xanh (3 test: JSON thường, 4 loại lỗi, dữ liệu không mã hóa được → 500).
+
+3 chỗ dễ sai nhất:
+1. Gọi `Header().Set` SAU `WriteHeader`/`Write` → header bị bỏ qua, client nhận `text/plain`. Thứ tự phải là Set header → WriteHeader → Write.
+2. Dùng `json.NewEncoder(w).Encode(v)` sau khi đã `WriteHeader(200)`: nếu mã hóa lỗi thì status 200 đã đi mất, client nhận 200 với body hỏng. Vì vậy Marshal trước.
+3. Đưa lỗi nội bộ (`err.Error()` từ DB, stack trace) vào `msg` → lộ thông tin cho client. Lỗi 500 chỉ nên trả câu chung, chi tiết ghi vào log.
 
 ## T-103 | Stage 1 | assignee: worker-backend | status: todo
 **Goal**
