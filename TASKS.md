@@ -576,7 +576,7 @@ Luồng chạy:
 3. `statement_timeout` ≥ `WriteTimeout` → server cắt kết nối trước khi handler trả 500, client chỉ thấy kết nối đứt. Đổi một trong hai mốc thì phải giữ quy tắc này (đã đặt thành hằng số cạnh nhau).
 
 
-## T-207 | Stage 2 | assignee: worker-devops | status: todo
+## T-207 | Stage 2 | assignee: worker-devops | status: review
 **Goal**
 Chạy thử toàn bộ luồng Stage 2 trên máy sạch và cập nhật README:
 - Mục "Cách chạy": `cp .env.example .env` → `make db-up` → `make migrate-up` → `make run` → `make smoke`. Thêm `make test-integration`.
@@ -587,7 +587,26 @@ Chạy thử toàn bộ luồng Stage 2 trên máy sạch và cập nhật READM
 **File KHÔNG được sửa**: `internal/**`, `cmd/**`, `migrations/**`, `docker-compose.yml`, `Makefile`
 **Phụ thuộc**: T-202, T-206 đã merge.
 **Done khi**: làm theo đúng README từ `make db-reset` (DB trống) tới `make smoke` PASS mà không phải gõ lệnh nào ngoài README; `make test-integration` xanh. Chạy `make smoke` 2 lần liên tiếp đều PASS.
-**Review note**: (worker ghi)
+**Review note** (worker-devops):
+Đã kiểm tra (trên main `9556bae` đã merge vào nhánh, Việt cho phép chạy `make db-reset` một lần):
+- `make db-reset` → healthy; `\dt` trên `orders`: "Did not find any relations" (DB trống).
+- Theo README: `cp .env.example .env` → `make db-up` → `make migrate-up` (`1/u create_orders`) → `make run` → log `connected to postgres ... statement_timeout_ms=5000`.
+- `make smoke` 2 lần liên tiếp: cả 6 bước OK, `SMOKE TEST PASS` (lần 1 đơn id=1, lần 2 id=2).
+- `make test-integration`: migrate `orders_test` rồi `go test -race -count=1 ./...` → `ok` handler + repository; chạy `-v` có `TEST_DATABASE_URL` thì 0 test SKIP.
+- `gofmt -l .` sạch, `go vet ./...` sạch.
+- Lệch so với README: cổng 8080 đang bị API của session lead chiếm (`/home/zit/order-service`, không phải của mình nên không tắt). Mình dùng đúng cách README ghi: `PORT=8081` trong `.env` + `BASE_URL=http://localhost:8081 make smoke`. Máy sạch (8080 trống) thì không cần bước này.
+- `scripts/smoke.sh` KHÔNG cần sửa: bước 1 lấy id của đơn vừa tạo, bước 3 chỉ cần ≥1 đơn, bước 6 dùng id 999999999.
+Luồng chạy:
+1. `cp .env.example .env`: Makefile `-include .env` rồi export `DATABASE_URL`, `PORT`... cho lệnh con.
+2. `make db-up`: compose bật Postgres; volume trống → tạo DB `orders` + chạy script init tạo `orders_test`; `--wait` đợi healthy.
+3. `make migrate-up`: golang-migrate áp các file `migrations/*.up.sql` chưa chạy, ghi phiên bản vào bảng `schema_migrations`.
+4. `make run`: api đọc `DATABASE_URL`, ping DB (5s), tạo pool có `statement_timeout`, nghe ở `PORT`.
+5. `make smoke`: 6 request thật qua handler → PostgresRepository → Postgres.
+6. `make test-integration`: migrate `orders_test` rồi chạy mọi test với `TEST_DATABASE_URL`, nên test Postgres chạy thật thay vì skip.
+3 chỗ dễ sai nhất:
+- Sau `make db-reset` phải chạy lại `make migrate-up`: DB mới trống, api vẫn khởi động được (ping OK) nhưng request đầu tiên trả 500 vì chưa có bảng. README đã ghi.
+- Cổng 8080 bị process khác chiếm thì `make run` lỗi "address already in use"; nhưng `make smoke` mặc định vẫn gọi 8080 và có thể PASS nhầm vào server KHÁC. Đổi `PORT` thì phải đổi cả `BASE_URL`.
+- Nhiều worktree dùng chung một Postgres (`name: order-service`): `make db-reset` ở bất kỳ worktree nào cũng xoá dữ liệu của tất cả, kể cả api đang chạy ở worktree khác.
 
 ---
 

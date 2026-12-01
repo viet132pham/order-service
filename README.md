@@ -18,15 +18,35 @@ có CI trên GitHub Actions và quan sát hệ thống bằng OpenTelemetry. D�
 
 ## Cách chạy
 
-Yêu cầu: Go 1.24, make.
+Yêu cầu: Go 1.24, make, Docker (có Compose v2), curl, jq,
+[golang-migrate CLI](https://github.com/golang-migrate/migrate) (`migrate`), [sqlc](https://sqlc.dev) (chỉ cần khi sửa `queries/`).
+
+Chạy lần đầu:
 
 ```bash
-make run      # chạy API
-make worker   # chạy worker
-make test     # chạy test
-make vet      # kiểm tra tĩnh
-make lint     # tạm thời = go vet (golangci-lint thêm ở Stage 7)
-make smoke    # smoke test 4 endpoint (cần `make run` ở terminal khác, cần curl + jq)
+cp .env.example .env   # biến môi trường local (DATABASE_URL, PORT...); .env không được commit
+make db-up             # bật Postgres trong Docker, đợi tới khi healthy
+make migrate-up        # tạo bảng orders, order_items
+make run               # chạy API (terminal 1), cần DATABASE_URL
+make smoke             # terminal 2: gọi thử 4 endpoint, in OK từng bước
+```
+
+Cổng 8080 đã bị chiếm: sửa `PORT=8081` trong `.env`, rồi chạy smoke với `BASE_URL=http://localhost:8081 make smoke`.
+
+Lệnh khác:
+
+```bash
+make test              # unit test (test cần Postgres tự skip)
+make test-integration  # migrate DB test (orders_test) rồi chạy mọi test với -race, cần make db-up trước
+make vet               # kiểm tra tĩnh
+make lint              # tạm thời = go vet (golangci-lint thêm ở Stage 7)
+make worker            # chạy worker
+make db-psql           # mở psql vào DB dev
+make db-down           # tắt Postgres, GIỮ dữ liệu
+make db-reset          # XOÁ HẾT dữ liệu rồi bật DB trống (sau đó chạy lại make migrate-up)
+make migrate-down      # lùi 1 migration
+make migrate-create name=ten_migration   # tạo cặp file migration mới
+make sqlc              # sinh lại code Go từ queries/*.sql
 ```
 
 Ví dụ gọi API (cổng mặc định 8080, đổi bằng biến môi trường `PORT`). Tiền tính bằng VND, số nguyên:
@@ -53,7 +73,9 @@ _(điền ở stage sau)_
 
 ## Quyết định thiết kế
 
-_(điền ở stage sau)_
+- **Đổi trạng thái đơn trong một transaction có `SELECT ... FOR UPDATE`**: khóa dòng đơn khi đọc status, kiểm tra luật chuyển rồi mới `UPDATE`. Hai request đổi cùng một đơn sẽ chạy lần lượt, không có chuyện cả hai cùng đọc `pending` rồi ghi đè lên nhau.
+- **Index `orders (user_id, created_at DESC, id DESC)`**: khớp đúng truy vấn "đơn của một user, mới nhất trước". Postgres đọc theo thứ tự của index, không phải sắp xếp lại. `id DESC` để thứ tự ổn định khi hai đơn trùng `created_at`.
+- **Tiền là `BIGINT` theo đơn vị VND**: số nguyên cộng trừ chính xác. Float sai số khi cộng tiền (0.1 + 0.2 ≠ 0.3), còn VND không có phần lẻ nên không cần `NUMERIC`.
 
 ## Chưa làm / định hướng
 
