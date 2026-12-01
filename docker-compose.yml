@@ -1,7 +1,7 @@
 # docker-compose.yml — hạ tầng chạy local cho order-service.
-# Stage 2 chỉ có Postgres; Redis, RabbitMQ... thêm ở các stage sau.
+# Stage 4: Postgres (dữ liệu chính) + Redis (cache, rate limit); RabbitMQ... thêm ở các stage sau.
 #
-# Lệnh hay dùng (Makefile bọc sẵn: make db-up / db-down / db-reset):
+# Lệnh hay dùng (Makefile bọc sẵn: make db-up / db-down / db-reset / redis-cli):
 #   docker compose up -d --wait   chạy nền, đợi tới khi healthcheck báo healthy
 #   docker compose down           dừng và xoá container, GIỮ volume → dữ liệu còn
 #   docker compose down -v        LỆNH PHÁ HUỶ: xoá cả volume pgdata → MẤT HẾT dữ liệu
@@ -36,6 +36,27 @@ services:
       # nên lệnh migrate chạy ngay sau đó không bị lỗi "connection refused".
       # $$ = ký tự $ thật: compose tự thay ${...}, còn $$ để shell trong container tự đọc biến.
       test: ["CMD-SHELL", "pg_isready -U $${POSTGRES_USER} -d $${POSTGRES_DB}"]
+      interval: 2s
+      timeout: 3s
+      retries: 15
+    restart: unless-stopped
+
+  redis:
+    image: redis:7-alpine
+    # Redis ở đây chỉ làm cache + bộ đếm rate limit: mất khi khởi động lại cũng không sao
+    # (cache tự nạp lại từ Postgres, bộ đếm chỉ sống 60s). Nên tắt hẳn ghi xuống đĩa:
+    #   --save ""         tắt RDB snapshot (chụp toàn bộ dữ liệu định kỳ)
+    #   --appendonly no   tắt AOF (ghi log từng lệnh ghi)
+    # → không cần volume. Lỗi hay gặp: viết --save "" trong dạng chuỗi (command: redis-server --save "")
+    # dễ bị tách sai dấu nháy; dạng mảng bên dưới truyền đúng một tham số rỗng.
+    command: ["redis-server", "--save", "", "--appendonly", "no"]
+    ports:
+      # Giống Postgres: chỉ bind 127.0.0.1. Redis mặc định KHÔNG có mật khẩu, mở 0.0.0.0
+      # là ai trong mạng cũng đọc/xóa được dữ liệu (lỗi bảo mật Redis rất phổ biến).
+      - "127.0.0.1:${REDIS_PORT:-6379}:6379"
+    healthcheck:
+      # redis-cli ping trả "PONG" khi Redis đã nhận lệnh → "up --wait" đợi tới lúc này.
+      test: ["CMD", "redis-cli", "ping"]
       interval: 2s
       timeout: 3s
       retries: 15

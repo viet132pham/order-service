@@ -24,10 +24,10 @@ Yêu cầu: Go 1.24, make, Docker (có Compose v2), curl, jq,
 Chạy lần đầu:
 
 ```bash
-cp .env.example .env   # biến môi trường local (DATABASE_URL, PORT, JWT_SECRET...); .env không được commit
-make db-up             # bật Postgres trong Docker, đợi tới khi healthy
+cp .env.example .env   # biến môi trường local (DATABASE_URL, REDIS_URL, PORT, JWT_SECRET...); .env không được commit
+make db-up             # bật Postgres + Redis trong Docker, đợi tới khi cả hai healthy
 make migrate-up        # tạo bảng orders, order_items, users
-make run               # chạy API (terminal 1), cần DATABASE_URL và JWT_SECRET (≥ 32 byte)
+make run               # chạy API (terminal 1), cần DATABASE_URL, REDIS_URL và JWT_SECRET (≥ 32 byte)
 make smoke             # terminal 2: register → login → orders có token, in OK từng bước
 ```
 
@@ -35,16 +35,21 @@ make smoke             # terminal 2: register → login → orders có token, in
 
 Cổng 8080 đã bị chiếm: sửa `PORT=8081` trong `.env`, rồi chạy smoke với `BASE_URL=http://localhost:8081 make smoke`.
 
+Redis trong Compose chỉ làm cache và bộ đếm rate limit nên KHÔNG lưu xuống đĩa: tắt/bật lại container là mất hết, không sao.
+Dev dùng Redis DB số 0 (`REDIS_URL=.../0`), test tích hợp dùng DB số 1 (`TEST_REDIS_URL=.../1`).
+`POST /auth/login` giới hạn 10 lần/phút/IP; `make smoke` gọi login 3 lần, nên chạy liền quá 3 lần trong một phút sẽ bị 429.
+
 Lệnh khác:
 
 ```bash
 make test              # unit test (test cần Postgres tự skip)
-make test-integration  # migrate DB test (orders_test) rồi chạy mọi test với -race, cần make db-up trước
+make test-integration  # migrate DB test (orders_test) rồi chạy mọi test với -race (cả test Redis), cần make db-up trước
 make vet               # kiểm tra tĩnh
 make lint              # tạm thời = go vet (golangci-lint thêm ở Stage 7)
 make worker            # chạy worker
 make db-psql           # mở psql vào DB dev
-make db-down           # tắt Postgres, GIỮ dữ liệu
+make redis-cli         # mở redis-cli trong container; ví dụ: echo 'KEYS order-service:*' | make -s redis-cli
+make db-down           # tắt Postgres + Redis, GIỮ dữ liệu Postgres
 make db-reset          # XOÁ HẾT dữ liệu rồi bật DB trống (sau đó chạy lại make migrate-up)
 make migrate-down      # lùi 1 migration
 make migrate-create name=ten_migration   # tạo cặp file migration mới
@@ -59,7 +64,8 @@ Mọi route `/orders` cần header `Authorization: Bearer <token>`; token lấy 
 curl -s -X POST localhost:8080/auth/register -H 'Content-Type: application/json' \
   -d '{"email":"a@example.com","password":"matkhau123"}' | jq
 
-# Đăng nhập → 200 + access_token (sai email hoặc mật khẩu → 401 INVALID_CREDENTIALS)
+# Đăng nhập → 200 + access_token (sai email hoặc mật khẩu → 401 INVALID_CREDENTIALS;
+# quá 10 lần/phút từ một IP → 429 RATE_LIMITED kèm header Retry-After)
 TOKEN=$(curl -s -X POST localhost:8080/auth/login -H 'Content-Type: application/json' \
   -d '{"email":"a@example.com","password":"matkhau123"}' | jq -r .access_token)
 
@@ -90,6 +96,8 @@ _(điền ở stage sau)_
 
 - **Đổi trạng thái đơn trong một transaction có `SELECT ... FOR UPDATE`**: khóa dòng đơn khi đọc status, kiểm tra luật chuyển rồi mới `UPDATE`. Hai request đổi cùng một đơn sẽ chạy lần lượt, không có chuyện cả hai cùng đọc `pending` rồi ghi đè lên nhau.
 - **Index `orders (user_id, created_at DESC, id DESC)`**: khớp đúng truy vấn "đơn của một user, mới nhất trước". Postgres đọc theo thứ tự của index, không phải sắp xếp lại. `id DESC` để thứ tự ổn định khi hai đơn trùng `created_at`.
+- **Cache-aside cho `GET /orders/{id}`** (app tự đọc Redis trước; không có thì đọc Postgres rồi ghi vào Redis, TTL 60s): khi đổi trạng thái thì XÓA key chứ không ghi giá trị mới, vì hai request cập nhật song song có thể ghi giá trị cũ đè lên giá trị mới. Vẫn còn một khe nhỏ (request đọc DB ra bản cũ, ghi vào cache sau khi request khác vừa xóa key); TTL 60s là giới hạn trên của thời gian dữ liệu cũ. Redis lỗi thì đọc thẳng DB, API không hỏng.
+- **Rate limit `POST /auth/login` kiểu fixed window** (đếm số lần trong từng khung 60s cố định, `INCR` + `EXPIRE` trong Redis): 10 lần/phút/IP, đúng hay sai mật khẩu đều tính. Đơn giản, nhưng quanh ranh giới hai khung có thể lọt tới 2× giới hạn; cần chặt hơn thì đổi sang sliding window. IP lấy từ kết nối TCP, KHÔNG tin `X-Forwarded-For` vì client tự đặt header này được (mỗi request giả một IP là vượt giới hạn). Redis lỗi thì cho qua (fail-open): ưu tiên người dùng đăng nhập được hơn là chặn tất cả.
 - **Tiền là `BIGINT` theo đơn vị VND**: số nguyên cộng trừ chính xác. Float sai số khi cộng tiền (0.1 + 0.2 ≠ 0.3), còn VND không có phần lẻ nên không cần `NUMERIC`.
 
 ## Chưa làm / định hướng

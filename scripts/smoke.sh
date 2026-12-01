@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# smoke.sh — smoke test cho API orders có đăng nhập JWT (Stage 3).
+# smoke.sh — smoke test cho API orders có đăng nhập JWT (Stage 3) + cache Redis (Stage 4).
 #
 # Smoke test = chạy nhanh vài request thật vào server đang chạy để chắc "luồng chính còn sống",
 # không thay cho unit test. Cách dùng:
@@ -9,6 +9,8 @@
 # Luồng: register A → login A lấy token → thao tác đơn kèm header Authorization
 #        → register + login B → B không xem được đơn của A.
 # Mỗi lần chạy dùng email mới (hậu tố ngẫu nhiên) nên chạy bao nhiêu lần cũng không trùng.
+# Mỗi lần chạy gọi /auth/login 3 lần (giới hạn 10 lần/phút/IP), nên chạy liền 3 lần trong một phút
+# vẫn qua. CỐ Ý không có bước "login tới khi bị 429": bước đó làm cạn giới hạn, lần chạy ngay sau sẽ fail.
 # Mật khẩu trong file này là giá trị test, không phải secret.
 #
 # Cần: curl, jq. Sai ở bước nào thì in tên bước + response rồi exit 1.
@@ -160,22 +162,31 @@ expect_status 200
 expect_json '.status == "paid"'
 ok
 
-# --- Bước 10: chuyển không hợp lệ paid → pending (không có trong luật chuyển) → 409.
-STEP="10. PATCH /orders/$ORDER_ID/status pending → 409"
+# --- Bước 10: đọc lại đơn sau khi PATCH → phải thấy paid. Bước 7 đã GET đơn này lúc còn pending,
+# nên (từ Stage 4) bản pending đang nằm trong cache Redis. Nếu PATCH quên xóa key cache thì
+# bước này nhận "pending" cũ (tới 60s, theo TTL) → bắt được lỗi cache không bị xóa.
+STEP="10. GET /orders/$ORDER_ID sau PATCH → status paid"
+req GET "/orders/$ORDER_ID" '' "$TOKEN_A"
+expect_status 200
+expect_json ".id == $ORDER_ID and .status == \"paid\""
+ok
+
+# --- Bước 11: chuyển không hợp lệ paid → pending (không có trong luật chuyển) → 409.
+STEP="11. PATCH /orders/$ORDER_ID/status pending → 409"
 req PATCH "/orders/$ORDER_ID/status" '{"status":"pending"}' "$TOKEN_A"
 expect_status 409
 expect_json '.code == "INVALID_TRANSITION"'
 ok
 
-# --- Bước 11: id không tồn tại → 404. Dùng số rất lớn để chắc chắn chưa có đơn nào.
-STEP="11. GET /orders/999999999 → 404"
+# --- Bước 12: id không tồn tại → 404. Dùng số rất lớn để chắc chắn chưa có đơn nào.
+STEP="12. GET /orders/999999999 → 404"
 req GET /orders/999999999 '' "$TOKEN_A"
 expect_status 404
 expect_json '.code == "NOT_FOUND"'
 ok
 
-# --- Bước 12: user B đọc đơn của A → 404 (không phải 403, để không lộ đơn đó có tồn tại).
-STEP="12. register + login B; B GET /orders/$ORDER_ID → 404"
+# --- Bước 13: user B đọc đơn của A → 404 (không phải 403, để không lộ đơn đó có tồn tại).
+STEP="13. register + login B; B GET /orders/$ORDER_ID → 404"
 req POST /auth/register "$(creds "$EMAIL_B")"
 expect_status 201
 login "$EMAIL_B"

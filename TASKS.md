@@ -923,7 +923,7 @@ Rate limit + nối Redis vào api. Gộp làm MỘT task để commit nào cũng
 - `redis-cli` thấy key `order-service:order:<id>` sau khi GET, mất sau khi PATCH.
 **Review note**: (worker ghi)
 
-## T-403 | Stage 4 | assignee: worker-devops | status: todo
+## T-403 | Stage 4 | assignee: worker-devops | status: review
 **Goal**
 - docker-compose: thêm service `redis` theo mục "Hạ tầng".
 - `.env.example`: thêm `REDIS_PORT`, `REDIS_URL`, `TEST_REDIS_URL`.
@@ -937,7 +937,19 @@ Rate limit + nối Redis vào api. Gộp làm MỘT task để commit nào cũng
 **File được sửa**: `docker-compose.yml`, `.env.example`, `Makefile`, `scripts/smoke.sh`, `README.md`
 **File KHÔNG được sửa**: `internal/**`, `cmd/**`, `go.mod`
 **Done khi**: `docker compose up -d --wait` thấy postgres + redis healthy; `make redis-cli` chạy được; sau khi backend merge thì `make smoke` PASS 2 lần liên tiếp.
-**Review note**: (worker ghi)
+**Review note**:
+- Luồng chạy: `make db-up` (= `docker compose up -d --wait`) bật Postgres + Redis, đợi cả hai healthy → `make run` (đọc `REDIS_URL` đã export) → `make smoke`. `make test-integration` truyền `TEST_DATABASE_URL` + `TEST_REDIS_URL` (DB số 1) chỉ cho lệnh `go test`; hai biến test KHÔNG export nên `make test` vẫn skip test tích hợp.
+- Đã kiểm tra (trong worktree os-devops, DB dùng chung, không chạy lệnh xóa dữ liệu):
+  - `docker compose config -q` OK. `up -d --wait --dry-run` trước: postgres chỉ "Running" (không tạo lại), chỉ tạo mới redis. Chạy thật: postgres vẫn là container cũ (CREATED 22 phút trước), redis mới; `docker compose ps` cả hai `healthy`, redis bind `127.0.0.1:6379`.
+  - `echo PING | make -s redis-cli` → `PONG`; `CONFIG GET save` → rỗng, `CONFIG GET appendonly` → `no`.
+  - `make -n test-integration` có `TEST_REDIS_URL="redis://localhost:6379/1"`; `make -n test` vẫn là `go test ./...`.
+  - `bash -n scripts/smoke.sh` OK. Build api Stage 3 (bản trên main, chưa có Redis), chạy `PORT=8084` + `BASE_URL=http://localhost:8084 make smoke`: 13/13 OK, PASS 2 lần liên tiếp; api tắt sạch (`shutdown complete`, exit 0).
+  - `gofmt -l .` sạch; `go vet ./...` sạch; `go test ./...` xanh (`GOTOOLCHAIN=local`).
+  - CHƯA kiểm: `make smoke` với api có Redis (chờ T-402 merge). Không chạy `make test-integration` (worker-backend đang dùng DB test).
+- 3 chỗ dễ sai nhất:
+  1. `--save ""` trong compose: dạng chuỗi (`command: redis-server --save ""`) dễ bị tách sai dấu nháy, nên dùng dạng mảng (`["redis-server", "--save", "", ...]`); đã kiểm bằng `CONFIG GET save` trả rỗng. Lưu ý: image `redis:7-alpine` tự khai báo `VOLUME /data` nên Docker vẫn tạo một anonymous volume (rỗng, vì không lưu gì); compose không khai báo volume nào. Muốn bỏ hẳn thì thêm `tmpfs: /data`.
+  2. Bước 10 smoke chỉ bắt được lỗi "PATCH quên xóa cache" vì bước 7 đã GET đơn đó (đưa bản `pending` vào cache) TRƯỚC khi PATCH. Đổi thứ tự hoặc bỏ bước 7 thì bước 10 luôn qua dù cache sai.
+  3. Rate limit 10 lần/phút/IP: mỗi lần smoke gọi login 3 lần → chạy liền 4 lần trong một phút sẽ bị 429 ở bước 3/4 (không phải lỗi code). Done khi "PASS 2 lần liên tiếp" vẫn an toàn. Thêm `redis-cli` dùng `exec -T` (để nhận lệnh qua stdin); gõ tay vẫn được, chỉ mất gợi ý lệnh của chế độ tương tác.
 
 ---
 

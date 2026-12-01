@@ -16,25 +16,29 @@ POSTGRES_DB ?= orders
 POSTGRES_PORT ?= 5432
 DATABASE_URL ?= postgres://order:order@localhost:5432/orders?sslmode=disable
 TEST_DATABASE_URL ?= postgres://order:order@localhost:5432/orders_test?sslmode=disable
+REDIS_PORT ?= 6379
+# Redis: dev dùng DB số 0, test dùng DB số 1 (đuôi /0, /1 trong URL) để test không đụng cache của api dev.
+REDIS_URL ?= redis://localhost:6379/0
+TEST_REDIS_URL ?= redis://localhost:6379/1
 PORT ?= 8080
 # Khóa ký JWT, giống .env.example: CHỈ cho dev, ≥ 32 byte (ngắn hơn thì api từ chối khởi động).
 # Production không dùng Makefile này mà truyền JWT_SECRET tự sinh (openssl rand -hex 32).
 JWT_SECRET ?= dev-only-jwt-secret-change-me-0123456789abcdef
 
 # export: đưa biến make thành biến môi trường cho lệnh con (go run, docker compose...).
-# CỐ Ý không export TEST_DATABASE_URL: nếu export thì `make test` cũng chạy test tích hợp
-# và fail khi DB chưa bật. Chỉ target test-integration truyền biến này.
-export POSTGRES_USER POSTGRES_PASSWORD POSTGRES_DB POSTGRES_PORT DATABASE_URL PORT JWT_SECRET
+# CỐ Ý không export TEST_DATABASE_URL và TEST_REDIS_URL: nếu export thì `make test` cũng chạy
+# test tích hợp và fail khi Docker chưa bật. Chỉ target test-integration truyền hai biến này.
+export POSTGRES_USER POSTGRES_PASSWORD POSTGRES_DB POSTGRES_PORT REDIS_PORT DATABASE_URL REDIS_URL PORT JWT_SECRET
 
 # .PHONY: báo cho make biết đây là tên lệnh, không phải tên file.
 # Nếu lỡ có file tên "test" trong thư mục, make vẫn chạy target test.
 .PHONY: run worker test vet lint smoke \
-	db-up db-down db-psql db-reset \
+	db-up db-down db-psql db-reset redis-cli \
 	migrate-up migrate-down migrate-create migrate-test sqlc test-integration
 
 # ---- Go ----
 
-# run: chạy HTTP API (cmd/api); DATABASE_URL, PORT, JWT_SECRET lấy từ .env đã export ở trên
+# run: chạy HTTP API (cmd/api); DATABASE_URL, REDIS_URL, PORT, JWT_SECRET lấy từ .env đã export ở trên
 run:
 	go run ./cmd/api
 
@@ -42,7 +46,7 @@ run:
 worker:
 	go run ./cmd/worker
 
-# test: chạy unit test (test tích hợp tự skip vì không có TEST_DATABASE_URL)
+# test: chạy unit test (test tích hợp tự skip vì không có TEST_DATABASE_URL / TEST_REDIS_URL)
 test:
 	go test ./...
 
@@ -58,19 +62,26 @@ lint:
 smoke:
 	bash scripts/smoke.sh
 
-# ---- Database (docker compose) ----
+# ---- Database + Redis (docker compose) ----
 
-# db-up: bật Postgres chạy nền, đợi tới khi healthcheck báo healthy
+# db-up: bật MỌI service (Postgres + Redis) chạy nền. --wait đợi tới khi TẤT CẢ service
+# có healthcheck báo healthy; một service không healthy thì lệnh trả lỗi.
 db-up:
 	docker compose up -d --wait
 
-# db-down: tắt Postgres, GIỮ volume (dữ liệu còn, lần sau db-up dùng lại)
+# db-down: tắt Postgres + Redis, GIỮ volume Postgres (dữ liệu còn; Redis vốn không lưu gì)
 db-down:
 	docker compose down
 
 # db-psql: mở psql vào database dev bên trong container (thoát bằng \q)
 db-psql:
 	docker compose exec postgres psql -U $(POSTGRES_USER) -d $(POSTGRES_DB)
+
+# redis-cli: mở redis-cli trong container (DB số 0 = dev; gõ SELECT 1 để sang DB test, thoát bằng quit).
+# -T: không cấp TTY giả, để gửi lệnh qua stdin được (echo PING | make -s redis-cli).
+# Gõ tay vẫn dùng được, chỉ mất phần gợi ý lệnh/lịch sử của chế độ tương tác.
+redis-cli:
+	docker compose exec -T redis redis-cli
 
 # db-reset: LỆNH PHÁ HUỶ — XOÁ HẾT dữ liệu (down -v xoá volume) rồi bật DB trống (chạy lại script init)
 db-reset:
@@ -100,7 +111,7 @@ migrate-test:
 sqlc:
 	sqlc generate
 
-# test-integration: migrate DB test rồi chạy toàn bộ test (kể cả test cần Postgres), bật race detector.
+# test-integration: migrate DB test rồi chạy toàn bộ test (kể cả test cần Postgres/Redis), bật race detector.
 # -count=1 tắt cache kết quả test: DB thay đổi nhưng code không đổi thì Go vẫn tưởng test cũ còn đúng.
 test-integration: migrate-test
-	TEST_DATABASE_URL="$(TEST_DATABASE_URL)" go test -race -count=1 ./...
+	TEST_DATABASE_URL="$(TEST_DATABASE_URL)" TEST_REDIS_URL="$(TEST_REDIS_URL)" go test -race -count=1 ./...
