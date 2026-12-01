@@ -769,7 +769,7 @@ Handler:
   2. Login trả 401 ngay khi email không tồn tại (không chạy bcrypt) → dò được email đã đăng ký qua thời gian phản hồi; hoặc dùng 2 câu lỗi khác nhau cho sai email/sai mật khẩu.
   3. Context key là `string` ("user_id") → package khác có thể đụng key; và để `user_id` trong struct request (dù bỏ qua) thì client vẫn gửi được mà không bị 400.
 
-## T-305 | Stage 3 | assignee: worker-backend | status: todo
+## T-305 | Stage 3 | assignee: worker-backend | status: review
 **Goal**
 Package `internal/config` (mục "Cấu hình") có test bằng `t.Setenv`. `cmd/api/main.go`: dùng `config.Load()`, tạo `TokenManager`, nối handler mới, graceful shutdown (mục "Graceful shutdown").
 **File được sửa**: `internal/config/**`, `cmd/api/main.go`
@@ -780,7 +780,20 @@ Package `internal/config` (mục "Cấu hình") có test bằng `t.Setenv`. `cmd
 - `JWT_SECRET` ngắn hơn 32 byte → exit 1.
 - `kill -TERM <pid>` → log `shutdown complete`, exit 0.
 - `make run` + `make smoke` (bản mới của T-306) PASS.
-**Review note**: (worker ghi)
+**Review note**:
+- Luồng: `config.Load()` đọc `PORT` (mặc định 8080), `DATABASE_URL`, `JWT_SECRET` (≥ 32 byte), gom mọi lỗi bằng `errors.Join`, câu lỗi chỉ nêu tên biến/độ dài, không in giá trị. `main.run()`: Load → `signal.NotifyContext(SIGINT, SIGTERM)` → pool → `NewPostgresRepository` (dùng cho cả orders và users) → `auth.NewTokenManager(cfg.JWTSecret)` → `handler.NewRouter(repo, repo, tokens)` → `ListenAndServe` trong goroutine; `select` chờ lỗi server hoặc tín hiệu → `stop()` → `srv.Shutdown` (context mới, 10s) → đọc `ErrServerClosed` → `pool.Close()` → log `shutdown complete` → exit 0.
+- Đã kiểm tra (binary build từ nhánh, PORT=8083, DB dev):
+  - Thiếu cả hai biến → exit 1, log: `thiếu biến môi trường DATABASE_URL\nthiếu biến môi trường JWT_SECRET ...` (cả hai trong một lỗi).
+  - `JWT_SECRET=short` → exit 1, `JWT_SECRET phải dài ít nhất 32 byte, hiện có 5 byte`.
+  - `kill -TERM` khi đang có 1 request login gửi body chậm 2s: log `shutdown signal received` → request đó vẫn nhận 401 đầy đủ sau 2,04s → kết nối MỚI sau SIGTERM bị từ chối (curl exit 7) → log `shutdown complete`, exit 0.
+  - `scripts/smoke.sh` bản mới (T-306) chưa có trên main nên chưa chạy `make smoke`. Tự gọi curl theo đúng 12 bước của T-306 (email ngẫu nhiên): register A 201 → register lại 409 `EMAIL_TAKEN` → login sai mật khẩu 401 `INVALID_CREDENTIALS` (email không tồn tại cũng 401 cùng câu) → login 200 (`token_type: Bearer`, `expires_in: 900`) → `GET /orders` không token 401 + `Www-Authenticate: Bearer` → POST đơn 201 (`user_id` từ token; gửi `user_id` → 400 `unknown field`) → GET 200 → list 200 → PATCH paid 200 → PATCH pending 409 → GET 999999999 404 → B GET đơn A 404, B PATCH đơn A 404, B list `[]` → token rác 401 `UNAUTHORIZED`. Đã tắt api.
+  - `gofmt -l .` sạch; `go vet ./...` sạch; `go test -race -count=1 ./...` xanh (config, auth, handler, repository); `make test-integration` xanh, `-v` thấy 5 test Postgres PASS, không SKIP.
+- PHÁT HIỆN CẦN LEAD QUYẾT: DB dev có 3 đơn cũ `user_id = 1` (Stage 1-2, khi chưa có users). Người ĐĂNG KÝ ĐẦU TIÊN trên DB dev nhận `id = 1` và thấy luôn 3 đơn cũ đó (đã thấy khi chạy thử: list của user A có đơn id 3 trạng thái paid không phải do A tạo). Chỉ là dữ liệu dev, nhưng trên production cùng tình huống là lộ dữ liệu. Không tự xử lý vì spec cấm xóa dữ liệu; hướng sửa nếu cần: migration gán đơn cũ cho một user "legacy" riêng, hoặc cho IDENTITY của users bắt đầu sau `max(orders.user_id)`.
+- Làm thêm/khác spec: `shutdownTimeout` là hằng 10s (spec ghi 10s); sau Shutdown đọc lại kênh lỗi để chắc chắn `ListenAndServe` đã trả `ErrServerClosed`; `defer pool.Close()` vẫn giữ cho đường lỗi (Close gọi 2 lần an toàn).
+- 3 chỗ dễ sai nhất:
+  1. Gọi `srv.Shutdown(ctx)` với chính `ctx` của NotifyContext (đã bị hủy) → Shutdown trả về ngay, không chờ request nào.
+  2. Đóng pool trước server → request đang chạy dở lỗi "closed pool" → 500. Thứ tự phải là server trước, DB sau.
+  3. Coi `http.ErrServerClosed` là lỗi → tắt bình thường mà exit 1 (Docker/K8s tưởng app crash); hoặc gọi `os.Exit` trong `run()` → bỏ qua mọi `defer`.
 
 ## T-306 | Stage 3 | assignee: worker-devops | status: todo
 **Goal**
