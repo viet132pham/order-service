@@ -40,6 +40,9 @@ func TestWriteError(t *testing.T) {
 		{http.StatusNotFound, codeNotFound, "không tìm thấy đơn"},
 		{http.StatusConflict, codeInvalidTransition, "không thể chuyển shipped sang paid"},
 		{http.StatusMethodNotAllowed, codeMethodNotAllowed, "method not allowed"},
+		{http.StatusUnauthorized, codeUnauthorized, "missing or invalid access token"},
+		{http.StatusUnauthorized, codeInvalidCredentials, invalidCredentialsMsg},
+		{http.StatusConflict, codeEmailTaken, "email already registered"},
 		{http.StatusInternalServerError, codeInternal, internalErrorMsg},
 	}
 	for _, tt := range tests {

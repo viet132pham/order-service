@@ -745,7 +745,7 @@ Package `internal/auth`, chỉ chứa logic, không có HTTP:
   2. Phát hiện trùng email bằng SELECT trước rồi INSERT → race khi 2 request đăng ký cùng lúc. Phải để UNIQUE chặn và đọc mã `23505` (không so chuỗi lỗi).
   3. Quên seed user trong test Postgres → mọi test tạo đơn fail vì FK (dễ nhầm là lỗi code).
 
-## T-304 | Stage 3 | assignee: worker-backend | status: todo
+## T-304 | Stage 3 | assignee: worker-backend | status: review
 **Goal**
 Handler:
 - `POST /auth/register`, `POST /auth/login` theo mục "API mới".
@@ -758,7 +758,16 @@ Handler:
 **File KHÔNG được sửa**: `internal/repository/**`, `internal/auth/**`, `cmd/**`
 **Phụ thuộc**: T-302, T-303.
 **Done khi**: `go test -race ./...` xanh.
-**Review note**: (worker ghi)
+**Review note**:
+- Luồng: `handler.NewRouter(orders, users, tokens)` thay cho `NewOrderHandler(repo).Routes()`: gán NotFound/MethodNotAllowed JSON cho cả router; `POST /auth/register`, `POST /auth/login` công khai; 4 route `/orders` nằm trong `r.Group` có `requireAuth(tokens)`. `requireAuth`: tách `Authorization` thành scheme + token (`strings.Cut`), scheme `Bearer` không phân biệt hoa thường, `tokens.Parse` → đặt user id vào context bằng key kiểu riêng `userIDKey{}`; lỗi → `WWW-Authenticate: Bearer` + 401 `UNAUTHORIZED`. Handler đơn lấy `userIDFrom(ctx)` truyền xuống repository. `createOrderRequest` bỏ `user_id` nên gửi `user_id` → 400 nhờ `DisallowUnknownFields`.
+- Register: chuẩn hóa email → `net/mail.ParseAddress` + địa chỉ parse ra phải trùng chuỗi + ≤ 254 → password 8..72 byte → bcrypt → `CreateUser` (`ErrEmailTaken` → 409). Response là `repository.User` (hash có `json:"-"`). Login: decode lỗi → 400; email không có → vẫn `CheckPassword(dummyHash, ...)` rồi 401; sai mật khẩu → 401 cùng câu `invalid email or password`; đúng → `{access_token, token_type: "Bearer", expires_in: 900}`.
+- Đã kiểm tra: `go test -race -count=1 ./internal/...` xanh (handler 92 subtest PASS). Bao: không token / Basic / `Bearer ` rỗng / token rác / hết hạn / ký bằng secret khác → 401 + `WWW-Authenticate: Bearer` (test kiểm header này với MỌI response: 401 phải có, còn lại không có); B GET/PATCH đơn của A → 404; B list → `[]`; B tạo đơn → `user_id` = 2; `user_id` trong body → 400; register 201 (đúng 3 field, không có `password_hash`, không chứa `$2a$`), email chuẩn hóa, 72 byte OK, 7/73 byte → 400, email sai/có tên hiển thị/rỗng/255 ký tự → 400, trùng (kể cả khác hoa thường) → 409; login đúng → token parse ra user 1, expires_in 900; sai mật khẩu và email không tồn tại → 401 cùng câu lỗi; JSON sai → 400; repo lỗi → 500; `/auth/nope` → 404 JSON, `GET /auth/login` → 405 JSON. `TestLoginThenUseToken` chạy cả luồng register → login → POST /orders. `gofmt`, `go vet ./internal/...` sạch.
+- `go test ./...` / `go vet ./...` ở commit NÀY còn lỗi ở `cmd/api` (`undefined: handler.NewOrderHandler`) vì T-304 không được sửa `cmd/**`; sửa ở T-305.
+- Khác/thêm so với spec: (1) Bỏ `NewOrderHandler`/`Routes()`, thay bằng một hàm `NewRouter` dựng cả `/auth` lẫn `/orders` để 404/405 JSON áp cho mọi route. (2) `dummyHash` là hằng bcrypt cost 10 viết sẵn (không hash lúc khởi động). (3) Login không validate format email/độ dài mật khẩu: sai gì cũng là 401 `INVALID_CREDENTIALS` (chỉ JSON hỏng mới 400), để không phân biệt được các trường hợp. (4) Route sai method/không tồn tại dưới `/orders` (vd `DELETE /orders`) trả 405/404 mà KHÔNG cần token: không trả dữ liệu gì nên không lộ. (5) Không có test đo thời gian cho `dummyHash` (đo thời gian trong test dễ fail ngẫu nhiên); chỉ kiểm bằng đọc code.
+- 3 chỗ dễ sai nhất:
+  1. Đặt `WWW-Authenticate` SAU `writeError` → header bị bỏ (đã gửi rồi). Phải đặt trước `WriteHeader`.
+  2. Login trả 401 ngay khi email không tồn tại (không chạy bcrypt) → dò được email đã đăng ký qua thời gian phản hồi; hoặc dùng 2 câu lỗi khác nhau cho sai email/sai mật khẩu.
+  3. Context key là `string` ("user_id") → package khác có thể đụng key; và để `user_id` trong struct request (dù bỏ qua) thì client vẫn gửi được mà không bị 400.
 
 ## T-305 | Stage 3 | assignee: worker-backend | status: todo
 **Goal**

@@ -4,14 +4,57 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"net/http"
 	"net/http/httptest"
 	"strings"
 	"testing"
+	"time"
 
+	"github.com/golang-jwt/jwt/v5"
+
+	"github.com/viet132pham/order-service/internal/auth"
 	"github.com/viet132pham/order-service/internal/repository"
 )
 
-// seededRepo tạo repo in-memory có sẵn 2 đơn:
+// testSecret là JWT secret chỉ dùng trong test (≥ 32 byte như config yêu cầu).
+var testSecret = []byte("handler-test-secret-0123456789abcdef")
+
+// testTokens là TokenManager dùng chung cho mọi test handler.
+var testTokens = auth.NewTokenManager(testSecret)
+
+// Hai user trong test. Bản in-memory không kiểm khóa ngoại, nên chỉ cần cấp token cho
+// id 1 và 2, không phải đăng ký thật.
+const (
+	userA int64 = 1 // chủ của 2 đơn trong seededRepo
+	userB int64 = 2 // không có đơn nào
+)
+
+// bearer cấp token thật cho userID và trả giá trị header Authorization.
+func bearer(t *testing.T, userID int64) string {
+	t.Helper()
+	token, _, err := testTokens.Issue(userID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return "Bearer " + token
+}
+
+// signedBearer ký token với claims tùy ý (để tạo token hết hạn, sai secret...).
+func signedBearer(t *testing.T, secret []byte, claims jwt.RegisteredClaims) string {
+	t.Helper()
+	token, err := jwt.NewWithClaims(jwt.SigningMethodHS256, claims).SignedString(secret)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return "Bearer " + token
+}
+
+// newTestRouter dựng router thật (NewRouter) với repo đơn cho trước; users là repo rỗng.
+func newTestRouter(orders repository.OrderRepository) http.Handler {
+	return NewRouter(orders, repository.NewMemoryRepository(), testTokens)
+}
+
+// seededRepo tạo repo in-memory có sẵn 2 đơn của userA:
 //   - id 1: pending
 //   - id 2: shipped (trạng thái cuối, dùng để thử 409)
 func seededRepo(t *testing.T) *repository.MemoryRepository {
@@ -20,7 +63,7 @@ func seededRepo(t *testing.T) *repository.MemoryRepository {
 	repo := repository.NewMemoryRepository()
 	for i := 0; i < 2; i++ {
 		_, err := repo.Create(ctx, repository.Order{
-			UserID: 1,
+			UserID: userA,
 			Status: repository.StatusPending,
 			Items:  []repository.OrderItem{{ProductID: 10, Quantity: 2, Price: 50000}},
 			Total:  100000,
@@ -29,13 +72,13 @@ func seededRepo(t *testing.T) *repository.MemoryRepository {
 			t.Fatal(err)
 		}
 	}
-	repo.UpdateStatus(ctx, 2, repository.StatusPaid)
-	repo.UpdateStatus(ctx, 2, repository.StatusShipped)
+	repo.UpdateStatus(ctx, userA, 2, repository.StatusPaid)
+	repo.UpdateStatus(ctx, userA, 2, repository.StatusShipped)
 	return repo
 }
 
 // failingRepo là repo giả luôn trả lỗi "nội bộ", dùng để thử nhánh 500.
-// Nhúng (embed) interface để không phải viết lại mọi hàm; chỉ ghi đè 4 hàm cần.
+// Nhúng (embed) interface để không phải viết lại mọi hàm; ghi đè 4 hàm đơn + 2 hàm user.
 type failingRepo struct{ repository.OrderRepository }
 
 var errDBDown = errors.New("db down: connection refused 10.0.0.5:5432")
@@ -43,30 +86,55 @@ var errDBDown = errors.New("db down: connection refused 10.0.0.5:5432")
 func (failingRepo) Create(context.Context, repository.Order) (repository.Order, error) {
 	return repository.Order{}, errDBDown
 }
-func (failingRepo) GetByID(context.Context, int64) (repository.Order, error) {
+func (failingRepo) GetByID(context.Context, int64, int64) (repository.Order, error) {
 	return repository.Order{}, errDBDown
 }
-func (failingRepo) List(context.Context, int, int) ([]repository.Order, error) {
+func (failingRepo) List(context.Context, int64, int, int) ([]repository.Order, error) {
 	return nil, errDBDown
 }
-func (failingRepo) UpdateStatus(context.Context, int64, repository.Status) (repository.Order, error) {
+func (failingRepo) UpdateStatus(context.Context, int64, int64, repository.Status) (repository.Order, error) {
 	return repository.Order{}, errDBDown
+}
+func (failingRepo) CreateUser(context.Context, string, string) (repository.User, error) {
+	return repository.User{}, errDBDown
+}
+func (failingRepo) GetUserByEmail(context.Context, string) (repository.User, error) {
+	return repository.User{}, errDBDown
 }
 
 // nilListRepo trả nil cho List (giả lập bản Postgres quên khởi tạo slice):
 // handler vẫn phải trả "data": [].
 type nilListRepo struct{ repository.OrderRepository }
 
-func (nilListRepo) List(context.Context, int, int) ([]repository.Order, error) { return nil, nil }
+func (nilListRepo) List(context.Context, int64, int, int) ([]repository.Order, error) {
+	return nil, nil
+}
 
-const validBody = `{"user_id":1,"items":[{"product_id":10,"quantity":2,"price":50000},{"product_id":11,"quantity":1,"price":0}]}`
+const validBody = `{"items":[{"product_id":10,"quantity":2,"price":50000},{"product_id":11,"quantity":1,"price":0}]}`
 
-// TestOrderAPI chạy mọi dòng trong bảng "Định dạng response (CHỐT)" của TASKS.md
-// qua router thật (Routes()), kiểm tra status, Content-Type và code lỗi.
+// Giá trị đặc biệt cho field authz trong bảng test.
+const (
+	authA    = ""        // mặc định: token hợp lệ của userA
+	authB    = "user-b"  // token hợp lệ của userB
+	authNone = "no-auth" // không gửi header Authorization
+)
+
+// TestOrderAPI chạy mọi dòng trong bảng "Định dạng response (CHỐT)" của TASKS.md và mục
+// "API mới" (Stage 3) qua router thật (NewRouter), kiểm tra status, Content-Type, code lỗi,
+// và header WWW-Authenticate với mọi 401.
 func TestOrderAPI(t *testing.T) {
+	past := time.Now().Add(-time.Hour)
+	expired := signedBearer(t, testSecret, jwt.RegisteredClaims{
+		Subject: "1", IssuedAt: jwt.NewNumericDate(past), ExpiresAt: jwt.NewNumericDate(past.Add(auth.TokenTTL)),
+	})
+	otherSecret := signedBearer(t, []byte("secret-khac-hoan-toan-dai-hon-32-byte"), jwt.RegisteredClaims{
+		Subject: "1", ExpiresAt: jwt.NewNumericDate(time.Now().Add(time.Minute)),
+	})
+
 	tests := []struct {
 		name     string
 		repo     repository.OrderRepository // nil → dùng seededRepo
+		authz    string                     // header Authorization: authA (mặc định), authB, authNone hoặc giá trị thô
 		method   string
 		path     string
 		body     string
@@ -74,29 +142,51 @@ func TestOrderAPI(t *testing.T) {
 		wantErr  string                          // code lỗi mong đợi; rỗng = thành công
 		check    func(t *testing.T, body []byte) // kiểm tra thêm body thành công (có thể nil)
 	}{
+		// ---- Xác thực (requireAuth) ----
+		{name: "GET list không token", authz: authNone, method: "GET", path: "/orders", wantCode: 401, wantErr: codeUnauthorized},
+		{name: "POST không token", authz: authNone, method: "POST", path: "/orders", body: validBody, wantCode: 401, wantErr: codeUnauthorized},
+		{name: "GET đơn không token", authz: authNone, method: "GET", path: "/orders/1", wantCode: 401, wantErr: codeUnauthorized},
+		{name: "PATCH không token", authz: authNone, method: "PATCH", path: "/orders/1/status", body: `{"status":"paid"}`, wantCode: 401, wantErr: codeUnauthorized},
+		{name: "scheme Basic", authz: "Basic dXNlcjpwYXNz", method: "GET", path: "/orders", wantCode: 401, wantErr: codeUnauthorized},
+		{name: "Bearer rỗng", authz: "Bearer ", method: "GET", path: "/orders", wantCode: 401, wantErr: codeUnauthorized},
+		{name: "chỉ có chữ Bearer", authz: "Bearer", method: "GET", path: "/orders", wantCode: 401, wantErr: codeUnauthorized},
+		{name: "token rác", authz: "Bearer abc.def.ghi", method: "GET", path: "/orders", wantCode: 401, wantErr: codeUnauthorized},
+		{name: "token hết hạn", authz: expired, method: "GET", path: "/orders", wantCode: 401, wantErr: codeUnauthorized},
+		{name: "token ký bằng secret khác", authz: otherSecret, method: "GET", path: "/orders", wantCode: 401, wantErr: codeUnauthorized},
+
+		// ---- Phân quyền: user B và đơn của A ----
+		{name: "B đọc đơn của A → 404", authz: authB, method: "GET", path: "/orders/1", wantCode: 404, wantErr: codeNotFound},
+		{name: "B PATCH đơn của A → 404", authz: authB, method: "PATCH", path: "/orders/1/status", body: `{"status":"paid"}`, wantCode: 404, wantErr: codeNotFound},
+		{name: "B list → chỉ đơn của B (rỗng)", authz: authB, method: "GET", path: "/orders", wantCode: 200, check: wantList(20, 0)},
+		{name: "B tạo đơn → user_id của B", authz: authB, method: "POST", path: "/orders", body: validBody, wantCode: 201,
+			check: func(t *testing.T, b []byte) {
+				if o := decodeOrder(t, b); o.UserID != userB {
+					t.Fatalf("user_id phải lấy từ token (2), được %d", o.UserID)
+				}
+			}},
+
 		// ---- POST /orders ----
 		{name: "tạo đơn hợp lệ", method: "POST", path: "/orders", body: validBody, wantCode: 201,
 			check: func(t *testing.T, b []byte) {
 				o := decodeOrder(t, b)
-				if o.ID != 3 || o.Status != repository.StatusPending || o.Total != 100000 || len(o.Items) != 2 {
+				if o.ID != 3 || o.UserID != userA || o.Status != repository.StatusPending || o.Total != 100000 || len(o.Items) != 2 {
 					t.Fatalf("đơn tạo ra sai: %+v", o)
 				}
 			}},
-		{name: "JSON sai cú pháp", method: "POST", path: "/orders", body: `{"user_id":`, wantCode: 400, wantErr: codeValidation},
+		{name: "gửi user_id trong body → 400", method: "POST", path: "/orders", body: `{"user_id":1,"items":[{"product_id":1,"quantity":1,"price":1}]}`, wantCode: 400, wantErr: codeValidation},
+		{name: "JSON sai cú pháp", method: "POST", path: "/orders", body: `{"items":`, wantCode: 400, wantErr: codeValidation},
 		{name: "body rỗng", method: "POST", path: "/orders", body: ``, wantCode: 400, wantErr: codeValidation},
-		{name: "field lạ", method: "POST", path: "/orders", body: `{"user_id":1,"userId":1,"items":[{"product_id":1,"quantity":1,"price":1}]}`, wantCode: 400, wantErr: codeValidation},
-		{name: "client tự gửi status", method: "POST", path: "/orders", body: `{"user_id":1,"status":"paid","items":[{"product_id":1,"quantity":1,"price":1}]}`, wantCode: 400, wantErr: codeValidation},
+		{name: "field lạ", method: "POST", path: "/orders", body: `{"userId":1,"items":[{"product_id":1,"quantity":1,"price":1}]}`, wantCode: 400, wantErr: codeValidation},
+		{name: "client tự gửi status", method: "POST", path: "/orders", body: `{"status":"paid","items":[{"product_id":1,"quantity":1,"price":1}]}`, wantCode: 400, wantErr: codeValidation},
 		{name: "dữ liệu thừa sau object", method: "POST", path: "/orders", body: validBody + `{}`, wantCode: 400, wantErr: codeValidation},
-		{name: "sai kiểu dữ liệu", method: "POST", path: "/orders", body: `{"user_id":"1","items":[{"product_id":1,"quantity":1,"price":1}]}`, wantCode: 400, wantErr: codeValidation},
-		{name: "body > 1MB", method: "POST", path: "/orders", body: `{"user_id":1,` + strings.Repeat(" ", 1<<20) + `"items":[{"product_id":1,"quantity":1,"price":1}]}`, wantCode: 400, wantErr: codeValidation},
-		{name: "user_id = 0", method: "POST", path: "/orders", body: `{"user_id":0,"items":[{"product_id":1,"quantity":1,"price":1}]}`, wantCode: 400, wantErr: codeValidation},
-		{name: "user_id âm", method: "POST", path: "/orders", body: `{"user_id":-5,"items":[{"product_id":1,"quantity":1,"price":1}]}`, wantCode: 400, wantErr: codeValidation},
-		{name: "items rỗng", method: "POST", path: "/orders", body: `{"user_id":1,"items":[]}`, wantCode: 400, wantErr: codeValidation},
-		{name: "thiếu items", method: "POST", path: "/orders", body: `{"user_id":1}`, wantCode: 400, wantErr: codeValidation},
-		{name: "product_id = 0", method: "POST", path: "/orders", body: `{"user_id":1,"items":[{"product_id":0,"quantity":1,"price":1}]}`, wantCode: 400, wantErr: codeValidation},
-		{name: "quantity = 0", method: "POST", path: "/orders", body: `{"user_id":1,"items":[{"product_id":1,"quantity":0,"price":1}]}`, wantCode: 400, wantErr: codeValidation},
-		{name: "price âm", method: "POST", path: "/orders", body: `{"user_id":1,"items":[{"product_id":1,"quantity":1,"price":-1}]}`, wantCode: 400, wantErr: codeValidation},
-		{name: "total tràn int64", method: "POST", path: "/orders", body: `{"user_id":1,"items":[{"product_id":1,"quantity":2,"price":9000000000000000000}]}`, wantCode: 400, wantErr: codeValidation},
+		{name: "sai kiểu dữ liệu", method: "POST", path: "/orders", body: `{"items":[{"product_id":"1","quantity":1,"price":1}]}`, wantCode: 400, wantErr: codeValidation},
+		{name: "body > 1MB", method: "POST", path: "/orders", body: `{` + strings.Repeat(" ", 1<<20) + `"items":[{"product_id":1,"quantity":1,"price":1}]}`, wantCode: 400, wantErr: codeValidation},
+		{name: "items rỗng", method: "POST", path: "/orders", body: `{"items":[]}`, wantCode: 400, wantErr: codeValidation},
+		{name: "thiếu items", method: "POST", path: "/orders", body: `{}`, wantCode: 400, wantErr: codeValidation},
+		{name: "product_id = 0", method: "POST", path: "/orders", body: `{"items":[{"product_id":0,"quantity":1,"price":1}]}`, wantCode: 400, wantErr: codeValidation},
+		{name: "quantity = 0", method: "POST", path: "/orders", body: `{"items":[{"product_id":1,"quantity":0,"price":1}]}`, wantCode: 400, wantErr: codeValidation},
+		{name: "price âm", method: "POST", path: "/orders", body: `{"items":[{"product_id":1,"quantity":1,"price":-1}]}`, wantCode: 400, wantErr: codeValidation},
+		{name: "total tràn int64", method: "POST", path: "/orders", body: `{"items":[{"product_id":1,"quantity":2,"price":9000000000000000000}]}`, wantCode: 400, wantErr: codeValidation},
 		{name: "POST lỗi nội bộ", repo: failingRepo{}, method: "POST", path: "/orders", body: validBody, wantCode: 500, wantErr: codeInternal},
 
 		// ---- GET /orders/{id} ----
@@ -147,6 +237,8 @@ func TestOrderAPI(t *testing.T) {
 		{name: "route không tồn tại", method: "GET", path: "/nope", wantCode: 404, wantErr: codeNotFound},
 		{name: "sai method trên /orders", method: "DELETE", path: "/orders", wantCode: 405, wantErr: codeMethodNotAllowed},
 		{name: "sai method trên /orders/{id}", method: "PUT", path: "/orders/1", wantCode: 405, wantErr: codeMethodNotAllowed},
+		{name: "route lạ dưới /auth", method: "POST", path: "/auth/nope", wantCode: 404, wantErr: codeNotFound},
+		{name: "GET /auth/login → 405", method: "GET", path: "/auth/login", wantCode: 405, wantErr: codeMethodNotAllowed},
 	}
 
 	for _, tt := range tests {
@@ -156,14 +248,31 @@ func TestOrderAPI(t *testing.T) {
 				repo = seededRepo(t)
 			}
 			req := httptest.NewRequest(tt.method, tt.path, strings.NewReader(tt.body))
+			switch tt.authz {
+			case authA:
+				req.Header.Set("Authorization", bearer(t, userA))
+			case authB:
+				req.Header.Set("Authorization", bearer(t, userB))
+			case authNone:
+			default:
+				req.Header.Set("Authorization", tt.authz)
+			}
 			rec := httptest.NewRecorder()
-			NewOrderHandler(repo).Routes().ServeHTTP(rec, req)
+			newTestRouter(repo).ServeHTTP(rec, req)
 
 			if rec.Code != tt.wantCode {
 				t.Fatalf("muốn status %d, được %d, body=%s", tt.wantCode, rec.Code, rec.Body)
 			}
 			if ct := rec.Header().Get("Content-Type"); ct != "application/json" {
 				t.Fatalf("muốn Content-Type application/json, được %q", ct)
+			}
+			// Mọi 401 phải kèm WWW-Authenticate: Bearer (chuẩn HTTP); response khác thì không.
+			wantWWW := ""
+			if rec.Code == 401 {
+				wantWWW = "Bearer"
+			}
+			if got := rec.Header().Get("WWW-Authenticate"); got != wantWWW {
+				t.Fatalf("muốn WWW-Authenticate %q, được %q", wantWWW, got)
 			}
 			if tt.wantErr != "" {
 				checkErrorBody(t, rec.Body.Bytes(), tt.wantErr)
