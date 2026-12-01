@@ -26,6 +26,25 @@ make worker   # chạy worker
 make test     # chạy test
 make vet      # kiểm tra tĩnh
 make lint     # tạm thời = go vet (golangci-lint thêm ở Stage 7)
+make smoke    # smoke test 4 endpoint (cần `make run` ở terminal khác, cần curl + jq)
+```
+
+Ví dụ gọi API (cổng mặc định 8080, đổi bằng biến môi trường `PORT`). Tiền tính bằng VND, số nguyên:
+
+```bash
+# Tạo đơn → 201
+curl -s -X POST localhost:8080/orders -H 'Content-Type: application/json' \
+  -d '{"user_id":1,"items":[{"product_id":10,"quantity":2,"price":50000}]}' | jq
+
+# Lấy đơn theo id → 200 (không có → 404)
+curl -s localhost:8080/orders/1 | jq
+
+# Danh sách có phân trang (limit mặc định 20, tối đa 100) → 200
+curl -s 'localhost:8080/orders?limit=10&offset=0' | jq
+
+# Đổi trạng thái → 200 (chuyển sai luật → 409)
+curl -s -X PATCH localhost:8080/orders/1/status -H 'Content-Type: application/json' \
+  -d '{"status":"paid"}' | jq
 ```
 
 ## Kiến trúc
