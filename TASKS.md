@@ -610,6 +610,165 @@ Luồng chạy:
 
 ---
 
+# Stage 3 — Đăng nhập JWT, cấu hình, graceful shutdown
+
+Thiết kế chung cho Stage 3 (lead quyết, worker làm theo):
+
+**Thư viện mới** (chạy `go get` với `GOTOOLCHAIN=local`; chọn bản còn hỗ trợ Go 1.24):
+- `github.com/golang-jwt/jwt/v5`: CLAUDE.md có ghi JWT. KHÔNG tự viết JWT bằng tay: viết tay rất dễ sai ở các lỗ như `alg: none`.
+- `golang.org/x/crypto/bcrypt`: hash mật khẩu. Thuộc nhóm `golang.org/x` do đội Go duy trì.
+
+**Schema (migration 000002)**
+- `users`:
+  - `id BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY`
+  - `email TEXT NOT NULL UNIQUE`
+  - `password_hash TEXT NOT NULL`
+  - `created_at TIMESTAMPTZ NOT NULL DEFAULT now()`
+- Email được chuẩn hóa trước khi lưu: `strings.ToLower(strings.TrimSpace(email))`. Nhờ vậy `UNIQUE` chặn được cả trường hợp `A@x.com` và `a@x.com`.
+- Khóa ngoại `orders.user_id → users(id)` thêm bằng `NOT VALID`. DB dev đang có đơn với `user_id = 1` mà chưa có user nào, và Stage này KHÔNG được xóa dữ liệu. `NOT VALID` chỉ kiểm tra các dòng MỚI, không quét dữ liệu cũ. File down: drop FK rồi drop `users`.
+
+**API mới**
+- `POST /auth/register` body `{"email","password"}`:
+  - 201 + `{"id","email","created_at"}`. KHÔNG bao giờ trả `password_hash` (struct dùng tag `json:"-"`).
+  - 400 `VALIDATION_ERROR`: email không hợp lệ (`net/mail.ParseAddress`, địa chỉ parse ra phải trùng chuỗi gửi lên, dài tối đa 254), hoặc password dưới 8 / trên 72 byte. 72 là giới hạn của bcrypt: phần thừa bị cắt âm thầm.
+  - 409 `EMAIL_TAKEN`.
+- `POST /auth/login` body `{"email","password"}`:
+  - 200 + `{"access_token": "...", "token_type": "Bearer", "expires_in": 900}`.
+  - 400 `VALIDATION_ERROR` khi body sai format.
+  - 401 `INVALID_CREDENTIALS`: dùng CÙNG một câu lỗi cho sai email và sai mật khẩu, để kẻ tấn công không dò được email nào đã đăng ký.
+  - Email không tồn tại thì VẪN chạy bcrypt so với một hash giả, để thời gian phản hồi giống hệt trường hợp sai mật khẩu (chống dò qua thời gian).
+- Mọi route `/orders...` bắt buộc header `Authorization: Bearer <token>`. Thiếu, sai, hết hạn hoặc sai thuật toán → 401 `UNAUTHORIZED`, kèm header `WWW-Authenticate: Bearer`.
+- `POST /orders` body chỉ còn `{"items": [...]}`. `user_id` lấy từ token. Gửi `user_id` trong body → 400 (field lạ). Response vẫn có `user_id`.
+- Mỗi user chỉ thấy đơn của mình. GET, PATCH đơn của user khác → 404 `NOT_FOUND` (KHÔNG trả 403, để không lộ việc đơn đó có tồn tại). List chỉ trả đơn của user đang đăng nhập.
+- Mã lỗi mới: `UNAUTHORIZED` (401), `INVALID_CREDENTIALS` (401), `EMAIL_TAKEN` (409). Định dạng lỗi `{error, code}` giữ nguyên.
+
+**JWT**
+- HS256. Claims: `sub` = user id (chuỗi số), `iat`, `exp` = iat + 15 phút. TTL là hằng số, không đưa vào cấu hình.
+- Khi parse phải có `jwt.WithValidMethods([]string{"HS256"})` (chặn `alg: none` và nhầm thuật toán) và `jwt.WithExpirationRequired()`. `sub` phải parse ra int64 > 0.
+- Secret lấy từ `JWT_SECRET`, BẮT BUỘC, tối thiểu 32 byte. Thiếu hoặc ngắn → api không khởi động.
+- KHÔNG log mật khẩu, token, `JWT_SECRET`, `DATABASE_URL`.
+
+**Repository (đổi interface, cả Memory và Postgres)**
+```go
+type OrderRepository interface {
+    Create(ctx context.Context, o Order) (Order, error)                                 // o.UserID do handler gán từ token
+    GetByID(ctx context.Context, userID, id int64) (Order, error)                       // không phải của user → ErrNotFound
+    List(ctx context.Context, userID int64, limit, offset int) ([]Order, error)         // chỉ đơn của user, mới nhất trước
+    UpdateStatus(ctx context.Context, userID, id int64, to Status) (Order, error)       // không phải của user → ErrNotFound
+}
+type User struct {
+    ID           int64     `json:"id"`
+    Email        string    `json:"email"`
+    PasswordHash string    `json:"-"`
+    CreatedAt    time.Time `json:"created_at"`
+}
+type UserRepository interface {
+    CreateUser(ctx context.Context, email, passwordHash string) (User, error) // trùng email → ErrEmailTaken
+    GetUserByEmail(ctx context.Context, email string) (User, error)          // không có → ErrNotFound
+}
+```
+- Lọc theo user nằm trong repository (SQL `WHERE id = $1 AND user_id = $2`), không để handler tự kiểm tra sau khi lấy. Đặt ở repository thì không có đường nào quên lọc.
+- `MemoryRepository` và `PostgresRepository` cài CẢ HAI interface. Postgres: lỗi unique violation (SQLSTATE `23505`, kiểm tra bằng `pgconn.PgError`) → `ErrEmailTaken`.
+- List dùng `WHERE user_id = $1 ORDER BY created_at DESC, id DESC LIMIT/OFFSET ::bigint`, nên giờ đã dùng index `orders_user_created_idx`.
+- Bộ test chung (`runRepositoryTests`) cập nhật theo interface mới và thêm test: user B không đọc, không đổi, không list được đơn của user A. Có test bộ chung cho UserRepository: tạo user, trùng email → `ErrEmailTaken`, lấy theo email, không có → `ErrNotFound`.
+
+**Cấu hình**
+- Package `internal/config`, hàm `Load() (Config, error)` đọc:
+  - `PORT` (mặc định 8080)
+  - `DATABASE_URL` (bắt buộc)
+  - `JWT_SECRET` (bắt buộc, ≥ 32 byte)
+- Thiếu nhiều biến thì báo HẾT trong một lỗi (`errors.Join`), không bắt người dùng sửa từng cái một.
+
+**Graceful shutdown** (tắt êm: ngừng nhận request mới, đợi request đang chạy xong rồi mới thoát)
+- Dùng `signal.NotifyContext(ctx, os.Interrupt, syscall.SIGTERM)`. Nhận tín hiệu thì gọi `srv.Shutdown` với timeout 10s, sau đó đóng pool (thứ tự: server trước, DB sau).
+- Tắt bình thường thì thoát mã 0 và log `shutdown complete`.
+
+**Phân vùng file Stage 3**
+- worker-backend: `migrations/`, `queries/`, `internal/`, `cmd/`, `go.mod`, `go.sum`, `sqlc.yaml`
+- worker-devops: `.env.example`, `Makefile`, `scripts/`, `README.md`, `docker-compose.yml`
+
+## T-301 | Stage 3 | assignee: worker-backend | status: todo
+**Goal**
+Tạo migration `000002_create_users` (bảng `users`, FK `NOT VALID`) theo mục "Schema". Thêm `queries/users.sql` (`CreateUser`, `GetUserByEmail`). Sửa `queries/orders.sql` để mọi câu đọc/ghi đơn lọc theo `user_id`. Chạy `sqlc generate`.
+**File được sửa**: `migrations/000002_create_users.up.sql`, `migrations/000002_create_users.down.sql`, `queries/users.sql`, `queries/orders.sql`, `internal/db/**` (sinh bằng sqlc)
+**File KHÔNG được sửa**: `migrations/000001_*` (đã chạy, không sửa), `Makefile`, `scripts/**`, `README.md`
+**Done khi**: trên DB dev đang có dữ liệu, `make migrate-up` chạy không lỗi; `make migrate-down` (lùi 000002) rồi `make migrate-up` lại chạy được. Chỉ chạy trên `orders_test` khi cần thử down, KHÔNG xóa dữ liệu dev. `sqlc generate` chạy lại không đổi file; `go build ./...` qua. INSERT đơn với `user_id` không tồn tại bị FK chặn.
+**Review note**: (worker ghi)
+
+## T-302 | Stage 3 | assignee: worker-backend | status: todo
+**Goal**
+Package `internal/auth`, chỉ chứa logic, không có HTTP:
+- `HashPassword`, `CheckPassword` (bcrypt, `bcrypt.DefaultCost`).
+- `TokenManager`, tạo bằng `NewTokenManager(secret []byte)`, có `Issue(userID int64) (token string, expiresIn time.Duration, err error)` và `Parse(token string) (userID int64, err error)`. Làm đúng theo mục "JWT".
+- Test: token đúng; sai chữ ký; hết hạn; `alg: none`; token ký bằng HS512; `sub` không phải số hoặc ≤ 0.
+**File được sửa**: `internal/auth/**`, `go.mod`, `go.sum`
+**File KHÔNG được sửa**: `internal/handler/**`, `internal/repository/**`, `cmd/**`
+**Done khi**: `go test -race ./internal/auth/` xanh, bao đủ các case trên.
+**Review note**: (worker ghi)
+
+## T-303 | Stage 3 | assignee: worker-backend | status: todo
+**Goal**
+Đổi repository theo mục "Repository" cho cả Memory và Postgres. Cập nhật bộ test chung và thêm test phân quyền + UserRepository.
+**File được sửa**: `internal/repository/**`, `go.mod`, `go.sum`
+**File KHÔNG được sửa**: `internal/handler/**` (sửa ở T-304), `internal/db/**` (chỉ sinh bằng sqlc), `cmd/**`
+**Phụ thuộc**: T-301.
+**Done khi**: `go test -race ./internal/repository/` (Memory) xanh; `make test-integration` xanh và test Postgres không SKIP.
+**Review note**: (worker ghi)
+
+## T-304 | Stage 3 | assignee: worker-backend | status: todo
+**Goal**
+Handler:
+- `POST /auth/register`, `POST /auth/login` theo mục "API mới".
+- Middleware Bearer nằm trong `internal/handler`, dùng `auth.TokenManager.Parse`. Middleware đặt user id vào context (key không export). Đặt ở handler để dùng được `writeError` mà không bị import vòng.
+- Mọi route `/orders` đi qua middleware; handler orders lấy user id từ context.
+- 404/405 JSON vẫn áp dụng cho mọi route, kể cả `/auth`.
+- Thêm các hằng mã lỗi mới vào `respond.go`.
+- Test httptest table-driven bao mọi dòng trong mục "API mới", kể cả: user B đọc/PATCH đơn của A → 404; `user_id` trong body → 400; không token / token sai / token hết hạn → 401 kèm `WWW-Authenticate`; response register không có field `password_hash`.
+**File được sửa**: `internal/handler/**`
+**File KHÔNG được sửa**: `internal/repository/**`, `internal/auth/**`, `cmd/**`
+**Phụ thuộc**: T-302, T-303.
+**Done khi**: `go test -race ./...` xanh.
+**Review note**: (worker ghi)
+
+## T-305 | Stage 3 | assignee: worker-backend | status: todo
+**Goal**
+Package `internal/config` (mục "Cấu hình") có test bằng `t.Setenv`. `cmd/api/main.go`: dùng `config.Load()`, tạo `TokenManager`, nối handler mới, graceful shutdown (mục "Graceful shutdown").
+**File được sửa**: `internal/config/**`, `cmd/api/main.go`
+**File KHÔNG được sửa**: `internal/handler/**`, `internal/repository/**`, `Makefile`, `.env.example`
+**Phụ thuộc**: T-304.
+**Done khi**
+- Thiếu cả `DATABASE_URL` lẫn `JWT_SECRET` → exit 1, log nêu cả hai biến.
+- `JWT_SECRET` ngắn hơn 32 byte → exit 1.
+- `kill -TERM <pid>` → log `shutdown complete`, exit 0.
+- `make run` + `make smoke` (bản mới của T-306) PASS.
+**Review note**: (worker ghi)
+
+## T-306 | Stage 3 | assignee: worker-devops | status: todo
+**Goal**
+- `.env.example`: thêm `JWT_SECRET` với giá trị CHỈ dùng cho dev, dài ≥ 32 byte; chú thích rằng production phải tự sinh (vd `openssl rand -hex 32`).
+- `Makefile`: thêm `JWT_SECRET ?=` (cùng giá trị dev) và export biến này.
+- `scripts/smoke.sh` viết lại cho luồng có đăng nhập. Email dùng hậu tố ngẫu nhiên (`$(date +%s)-$RANDOM`) để chạy nhiều lần không trùng. Các bước:
+  1. register A → 201
+  2. register A lần nữa → 409 `EMAIL_TAKEN`
+  3. login sai mật khẩu → 401 `INVALID_CREDENTIALS`
+  4. login A → 200, lấy token
+  5. `GET /orders` không token → 401 `UNAUTHORIZED`
+  6. POST đơn (không có `user_id`) → 201
+  7. GET đơn theo id → 200
+  8. list → 200
+  9. PATCH sang paid → 200
+  10. PATCH sang pending → 409
+  11. GET id 999999999 → 404
+  12. register + login B; B GET đơn của A → 404
+- README: cập nhật ví dụ curl (register, login, gọi kèm `Authorization`).
+**File được sửa**: `.env.example`, `Makefile`, `scripts/smoke.sh`, `README.md`
+**File KHÔNG được sửa**: `internal/**`, `cmd/**`, `migrations/**`, `go.mod`
+**Phụ thuộc**: viết theo spec được ngay; chạy thật cần T-305 đã merge.
+**Done khi**: `bash -n` qua; sau khi backend merge thì `make smoke` PASS 2 lần liên tiếp.
+**Review note**: (worker ghi)
+
+---
+
 # Lead review
 
 ## Review T-001 (worker-backend, commit 9c498b6) — APPROVE
