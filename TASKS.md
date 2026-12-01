@@ -504,7 +504,7 @@ Lệch so với mô tả task (cần lead xem):
 3. Quên `.UTC()` → máy WSL múi +07 trả `"+07:00"` thay vì `"Z"`. Test với máy UTC sẽ không thấy lỗi, nên test `TimesAreUTC` nên chạy kèm `TZ=Asia/Ho_Chi_Minh`.
 
 
-## T-206 | Stage 2 | assignee: worker-backend | status: todo
+## T-206 | Stage 2 | assignee: worker-backend | status: review
 **Goal**
 Nối Postgres vào `cmd/api/main.go` theo mục "Timeout" và "Cấu hình":
 - Đọc `DATABASE_URL` (thiếu → log + `exit 1`).
@@ -520,7 +520,26 @@ Nối Postgres vào `cmd/api/main.go` theo mục "Timeout" và "Cấu hình":
 - Không có `DATABASE_URL` → thoát mã 1 với log rõ ràng.
 - DB tắt (`make db-down`) → `make run` thoát mã 1 sau ≤ 5s, không treo.
 - `make db-up && make migrate-up && make run`, rồi `make smoke` PASS. Tắt api, bật lại: `GET /orders/{id}` của đơn vừa tạo vẫn trả 200 (dữ liệu đã nằm trong DB).
-**Review note**: (worker ghi)
+**Review note** (worker-backend):
+Luồng chạy:
+1. `main()` chỉ gọi `run()`; lỗi → log `api stopped` + `os.Exit(1)`. Tách ra vì `os.Exit` bỏ qua mọi `defer`, nếu viết thẳng trong `main` thì `defer pool.Close()` không bao giờ chạy.
+2. `run()` đọc `DATABASE_URL`; rỗng → lỗi "thiếu biến môi trường DATABASE_URL". Không lùi về in-memory, không log URL (chứa mật khẩu).
+3. `newPool`: `pgxpool.ParseConfig` → `RuntimeParams["statement_timeout"] = "5000"` → `NewWithConfig` (chưa kết nối) → `Ping` với timeout 5s; lỗi → đóng pool, trả lỗi. Thành công → log host + database + `statement_timeout_ms`, không có mật khẩu.
+4. `defer pool.Close()` → `NewPostgresRepository(pool)` → handler, router, middleware giữ nguyên Stage 1.
+5. `http.Server` giữ `WriteTimeout` 10s; hằng `statementTimeout` (5s) < `writeTimeout` (10s), chú thích giải thích quy tắc.
+Đã kiểm tra (Postgres 17 tạm bằng `docker run`, cổng 55432; T-201/T-202 chưa merge nên chưa chạy được bằng `make db-up`/`make db-down`):
+- Không có `DATABASE_URL` → exit 1, log `thiếu biến môi trường DATABASE_URL`.
+- URL sai cú pháp chứa mật khẩu → exit 1, log hiện `order:xxxxxx@...` (pgx tự che mật khẩu).
+- DB tắt (cổng đóng) → exit 1 sau 0,01s. DB không trả lời (IP không tồn tại) → exit 1 sau 5,0s (`context deadline exceeded`), không treo.
+- Chạy với DB thật: `make smoke` PASS 6/6, chạy lần 2 vẫn PASS. Tắt api, bật lại: `GET /orders/1` → 200 với đúng dữ liệu (status `paid` từ bước smoke). List `[2,1]`, mỗi đơn đủ items. `offset=3000000000` → `"data": []` (không lỗi int32).
+- statement_timeout thật: psql giữ khóa đơn 2 (`FOR UPDATE` + `pg_sleep(8)`), gọi `PATCH /orders/2/status` → `500 {"error":"internal error","code":"INTERNAL"}` sau 5,0s; log ghi `canceling statement due to statement timeout (SQLSTATE 57014)` kèm request_id. Sau đó không còn kết nối `idle in transaction` (defer Rollback đã chạy).
+- `gofmt -l .`, `go vet ./...` sạch; `go test -race ./...` xanh.
+
+3 chỗ dễ sai nhất:
+1. `defer pool.Close()` trong hàm có `os.Exit` → defer không chạy. Phải đưa logic vào `run() error`.
+2. Log/bọc lỗi kèm `DATABASE_URL` → lộ mật khẩu vào log. Chỉ log host/database; lỗi parse của pgx đã tự che mật khẩu, lỗi tự viết thì không được nối URL vào.
+3. `statement_timeout` ≥ `WriteTimeout` → server cắt kết nối trước khi handler trả 500, client chỉ thấy kết nối đứt. Đổi một trong hai mốc thì phải giữ quy tắc này (đã đặt thành hằng số cạnh nhau).
+
 
 ## T-207 | Stage 2 | assignee: worker-devops | status: todo
 **Goal**
