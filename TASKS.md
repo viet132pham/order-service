@@ -1109,3 +1109,24 @@ Kiểm tra trên bản gộp main + 2 nhánh (DB dùng chung, không chạy lệ
 
 **Vấn đề đã biết (dữ liệu dev, KHÔNG chặn merge)**
 - DB dev có đơn cũ `user_id = 1` từ Stage 1–2. User đăng ký đầu tiên trên DB dev nhận id 1 nên "sở hữu" các đơn đó. Chỉ là dữ liệu dev (chưa có production, DB test luôn sạch). Không sửa vì lần này cấm lệnh xóa dữ liệu. Bài học cho production: trước khi thêm khóa ngoại cho dữ liệu cũ, gán đơn mồ côi cho một user "legacy" riêng (hoặc cho IDENTITY của `users` bắt đầu sau `max(orders.user_id)`), rồi mới `VALIDATE CONSTRAINT`.
+
+## Review Stage 4: T-401, T-402 (worker-backend, 88ec42e, b1e3533) + T-403 (worker-devops, 335b947) — APPROVE, ĐÃ MERGE
+
+Kiểm tra trên bản gộp main + 2 nhánh, dùng Postgres + Redis của compose (không chạy lệnh xóa dữ liệu):
+- Merge không xung đột; gofmt, go vet sạch; `go test -race ./...` xanh (auth, cache, config, handler, ratelimit, repository).
+- `make test-integration` xanh (Makefile đã truyền `TEST_REDIS_URL`); chạy `-v` với cả hai biến: 0 test SKIP.
+- api PORT=8082 + `make smoke` (13 bước, có bước "GET sau PATCH") PASS 2 lần liên tiếp.
+- Cache: sau GET key `order-service:order:<id>` có TTL 60; sau PATCH key mất.
+- Rate limit: cùng một phút, lượt login thứ 11 trở đi trả 429. `Retry-After` làm tròn lên, luôn ≥ 1.
+- SIGTERM → `shutdown complete`, exit 0.
+
+**Phần làm thêm: CHẤP NHẬN**
+- Timeout Redis ngắn (dial 1s, đọc/ghi 500ms, không retry): đúng. Mặc định của go-redis có thể làm request chờ lâu hơn `writeTimeout` 10s, và khi đó fail-open vô nghĩa. Quy tắc mới: timeout của mọi phụ thuộc (DB, Redis) phải nhỏ hơn `writeTimeout`.
+- Không bọc lỗi `redis.ParseURL` vào thông báo, vì lỗi của net/url in nguyên URL kèm mật khẩu. Có test kiểm điều này: tốt.
+- `TestRedisDown` luôn chạy (trỏ cổng không ai nghe), không cần Redis thật: tốt.
+- go-redis v9.22.0 (bản cuối còn chạy với Go 1.24).
+
+**Vấn đề đã biết (không chặn)**
+- Test "lần 11 bị chặn" có thể fail nếu chạy đúng lúc chuyển phút (fixed window). Chạy lại là qua.
+- Không retry lệnh Redis, nên sau khi Redis khởi động lại, request đầu có thể gặp kết nối chết. Request đó vẫn fail-open và có log warn.
+- Image `redis:7-alpine` tự khai báo `VOLUME /data`, nên Docker tạo một anonymous volume (volume không tên) rỗng. Muốn bỏ thì thêm `tmpfs: /data` ở task devops sau.
