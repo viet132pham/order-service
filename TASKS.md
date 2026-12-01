@@ -961,6 +961,99 @@ Rate limit + nối Redis vào api. Gộp làm MỘT task để commit nào cũng
 
 ---
 
+# Stage 5 — Docker hoá toàn bộ
+
+Thiết kế chung cho Stage 5 (lead quyết, worker làm theo):
+
+**Phạm vi**
+- Compose chạy: `postgres`, `redis`, `migrate` (chạy migration một lần rồi thoát), `api`.
+- CHƯA có `rabbitmq` và container `worker`: `cmd/worker` hiện chỉ in log rồi thoát, chạy trong container với `restart` sẽ lặp vô hạn. Cả hai thêm ở Stage 6.
+
+**Dockerfile (multi-stage, chỉ build api)**
+- Stage build: `golang:1.24-alpine`.
+  - `COPY go.mod go.sum` → `go mod download` TRƯỚC, rồi mới `COPY . .`. Vì sao: Docker cache theo từng lớp; sửa code mà không đổi dependency thì không phải tải lại module.
+  - Build bằng `CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o /out/api ./cmd/api`.
+- Stage chạy: `gcr.io/distroless/static-debian12:nonroot`. Image chỉ có binary (không shell, không package manager), chạy bằng user không phải root (uid 65532).
+  - `EXPOSE 8080`.
+  - `ENTRYPOINT ["/api"]`.
+- `.dockerignore`: `.git`, `.env`, `bin/`, `*.out`, `coverage*`, `.idea/`, `.vscode/`. `.env` KHÔNG được lọt vào image.
+
+**Healthcheck của api**
+- distroless không có `curl`/`wget`/shell, nên healthcheck chạy chính binary: `["CMD", "/api", "-healthcheck"]`.
+- `GET /healthz`: không cần token, không bị rate limit.
+  - Ping Postgres (timeout 1s). Được → 200 `{"status":"ok"}`. Lỗi → 503 `{"error":"database unavailable","code":"UNAVAILABLE"}`.
+  - KHÔNG kiểm Redis. Api vẫn chạy khi Redis sập (fail-open, Stage 4); nếu healthz kiểm Redis thì Redis sập sẽ đánh dấu api unhealthy, dù api vẫn phục vụ được.
+- `api -healthcheck`: GET `http://127.0.0.1:$PORT/healthz` với timeout 2s; 200 thì exit 0, khác thì exit 1. Chế độ này KHÔNG đọc `DATABASE_URL`/`JWT_SECRET`, nên phải rẽ nhánh trước `config.Load`.
+
+**Migration khi khởi động**
+- Service `migrate`:
+  - image `migrate/migrate` GHIM phiên bản (vd `v4.18.3`, worker kiểm tra tag có thật).
+  - mount `./migrations:/migrations:ro`.
+  - `command: ["-path", "/migrations", "-database", "<URL tới postgres:5432>", "up"]`.
+  - `depends_on: postgres: condition: service_healthy`.
+  - `restart: "no"`.
+- `api`: `depends_on` gồm `migrate: condition: service_completed_successfully` và `redis: condition: service_healthy`.
+- Migration lỗi → api KHÔNG khởi động. Đây là điều mong muốn: code mới chạy trên schema cũ còn tệ hơn.
+
+**Service api**
+- `build: .`, `image: order-service-api:dev`, `restart: unless-stopped`.
+- Cổng chỉ bind `127.0.0.1:${API_PORT:-8080}:8080`. Máy dev đang có tiến trình khác chiếm 8080, nên kiểm tra với `API_PORT=8082` và `BASE_URL=http://localhost:8082`.
+- Biến môi trường:
+  - `PORT=8080`
+  - `DATABASE_URL`: host `postgres`, KHÔNG phải `localhost`. Trong container, `localhost` là chính container đó.
+  - `REDIS_URL`: host `redis`.
+  - `JWT_SECRET: ${JWT_SECRET:?...}`: thiếu thì compose báo lỗi ngay, không có giá trị mặc định trong compose.
+- Healthcheck như trên: `interval` 5s, `timeout` 3s, `retries` 10, `start_period` 5s.
+
+**Không đổi**
+- `make run` (api chạy trên máy) vẫn dùng được song song.
+- `name: order-service` giữ nguyên. Volume `pgdata` dùng tiếp: KHÔNG `down -v`.
+
+**Phân vùng file Stage 5**
+- worker-backend: `internal/handler/**`, `cmd/api/main.go`
+- worker-devops: `Dockerfile`, `.dockerignore`, `docker-compose.yml`, `.env.example`, `Makefile`, `README.md`, `scripts/`
+
+## T-501 | Stage 5 | assignee: worker-backend | status: todo
+**Goal**
+- `GET /healthz` theo mục "Healthcheck của api". Handler phụ thuộc một interface nhỏ khai báo trong package handler (`type pinger interface { Ping(context.Context) error }`); `*pgxpool.Pool` thỏa interface này.
+- Cờ `-healthcheck` trong `cmd/api/main.go` (dùng `flag` của thư viện chuẩn).
+- Test handler: ping được → 200; ping lỗi → 503 + body `{error, code}`; không cần token; không bị rate limit.
+**File được sửa**: `internal/handler/**`, `cmd/api/main.go`
+**File KHÔNG được sửa**: `internal/repository/**`, `internal/cache/**`, `internal/ratelimit/**`, `internal/config/**`, `Dockerfile`, `docker-compose.yml`, `Makefile`
+**Done khi**
+- `go test -race ./...` xanh.
+- Chạy api trên máy: `curl /healthz` → 200.
+- `api -healthcheck` exit 0 khi api chạy, exit 1 khi api tắt.
+- Mỗi commit build được.
+**Review note**: (worker ghi)
+
+## T-502 | Stage 5 | assignee: worker-devops | status: todo
+**Goal**
+- `Dockerfile`, `.dockerignore` theo mục "Dockerfile". Chú thích tiếng Việt giải thích từng lớp.
+- `docker-compose.yml`: thêm `migrate` và `api` theo các mục trên. Giữ nguyên `postgres`, `redis` (KHÔNG đổi cấu hình làm container cũ bị tạo lại vô cớ).
+- `.env.example`: thêm `API_PORT`.
+- Makefile:
+  - `docker-build` (`docker compose build api`)
+  - `up` (`docker compose up -d --build --wait`)
+  - `down` (`docker compose down`, GIỮ volume)
+  - `logs` (`docker compose logs -f api`)
+  - Không có target nào dùng `-v`.
+- README: mục "Chạy bằng Docker": `cp .env.example .env` → `make up` → `BASE_URL=http://localhost:$API_PORT make smoke`. Mục "Quyết định thiết kế" thêm: multi-stage + distroless + non-root; migration chạy bằng service riêng.
+**File được sửa**: `Dockerfile`, `.dockerignore`, `docker-compose.yml`, `.env.example`, `Makefile`, `README.md`
+**File KHÔNG được sửa**: `internal/**`, `cmd/**`, `go.mod`, `migrations/**`
+**Phụ thuộc**: healthcheck cần T-501. Viết trước được; kiểm tra đầy đủ sau khi `git merge main` có T-501.
+**Done khi**
+- `docker compose build` qua.
+- `docker image ls order-service-api:dev` dưới 30MB.
+- `docker run --rm --entrypoint "" order-service-api:dev id` lỗi (không có shell/id: chứng minh distroless).
+- `docker inspect` thấy `User` là `nonroot` hoặc `65532`.
+- `API_PORT=8082 docker compose up -d --wait` → postgres, redis, api healthy; migrate `Exited (0)`.
+- `BASE_URL=http://localhost:8082 make smoke` PASS 2 lần.
+- `.env` không có trong image (`docker run --rm --entrypoint /api order-service-api:dev -h` không cần; kiểm bằng `docker save` hoặc `docker history` rằng không COPY `.env`).
+**Review note**: (worker ghi)
+
+---
+
 # Lead review
 
 ## Review T-001 (worker-backend, commit 9c498b6) — APPROVE
