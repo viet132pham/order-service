@@ -886,7 +886,7 @@ Thiết kế chung cho Stage 4 (lead quyết, worker làm theo):
 - worker-backend: `internal/`, `cmd/`, `go.mod`, `go.sum`
 - worker-devops: `docker-compose.yml`, `.env.example`, `Makefile`, `scripts/`, `README.md`
 
-## T-401 | Stage 4 | assignee: worker-backend | status: todo
+## T-401 | Stage 4 | assignee: worker-backend | status: review
 **Goal**
 `internal/cache`: `CachedOrderRepository` theo mục "Cache-aside".
 Test với Redis thật (`TEST_REDIS_URL`, không có thì Skip), repo bên trong là `MemoryRepository`. Các case:
@@ -899,7 +899,11 @@ Test với Redis thật (`TEST_REDIS_URL`, không có thì Skip), repo bên tron
 **File được sửa**: `internal/cache/**`, `go.mod`, `go.sum`
 **File KHÔNG được sửa**: `internal/repository/**`, `internal/handler/**`, `cmd/**`
 **Done khi**: `go test -race ./...` xanh (không có Redis thì Skip); `make test-integration` xanh và test cache không SKIP.
-**Review note**: (worker ghi)
+**Review note**:
+- Thư viện: `github.com/redis/go-redis/v9 v9.22.0` = bản mới nhất có `go 1.24` trong go.mod (v9.23+ đòi Go 1.26). pgx, x/crypto giữ nguyên.
+- Luồng: `GetByID` → `GET <prefix>order:<id>` → hit: so `UserID` (khác → ErrNotFound) → trả; miss (`redis.Nil`) hoặc Redis lỗi → repo bên trong → OK thì `SET ... EX 60`. `UpdateStatus` → repo bên trong → OK thì `DEL`. `Create`/`List` đi thẳng. Giá trị JSON hỏng → coi như miss, log warn.
+- Đã kiểm tra: 6 test trong `internal/cache/order_test.go` với Redis thật (container tạm cổng 56379, DB 1, prefix ngẫu nhiên, không FLUSHDB) đều PASS: hit lần 2 (repo đếm 1 lần), user khác → ErrNotFound qua cache, DEL sau UpdateStatus + GET ra `paid`, ErrNotFound không cache (cả id không có và đơn của user khác), TTL trong (0, 60s]. `TestRedisDown` (127.0.0.1:1) không cần biến môi trường nên luôn chạy: GET/PATCH/List vẫn đúng. gofmt, go vet sạch.
+- 3 chỗ dễ sai nhất: (1) quên so `UserID` khi hit → user B đọc được đơn của A đang nằm trong cache (test không có cache vẫn xanh nên rất dễ lọt); (2) cache `ErrNotFound` hoặc xóa key TRƯỚC khi ghi DB; (3) coi `redis.Nil` là lỗi → log rác mỗi lần miss.
 
 ## T-402 | Stage 4 | assignee: worker-backend | status: todo
 **Goal**
