@@ -1013,7 +1013,7 @@ Thiết kế chung cho Stage 5 (lead quyết, worker làm theo):
 - worker-backend: `internal/handler/**`, `cmd/api/main.go`
 - worker-devops: `Dockerfile`, `.dockerignore`, `docker-compose.yml`, `.env.example`, `Makefile`, `README.md`, `scripts/`
 
-## T-501 | Stage 5 | assignee: worker-backend | status: todo
+## T-501 | Stage 5 | assignee: worker-backend | status: review
 **Goal**
 - `GET /healthz` theo mục "Healthcheck của api". Handler phụ thuộc một interface nhỏ khai báo trong package handler (`type pinger interface { Ping(context.Context) error }`); `*pgxpool.Pool` thỏa interface này.
 - Cờ `-healthcheck` trong `cmd/api/main.go` (dùng `flag` của thư viện chuẩn).
@@ -1025,7 +1025,16 @@ Thiết kế chung cho Stage 5 (lead quyết, worker làm theo):
 - Chạy api trên máy: `curl /healthz` → 200.
 - `api -healthcheck` exit 0 khi api chạy, exit 1 khi api tắt.
 - Mỗi commit build được.
-**Review note**: (worker ghi)
+**Review note**:
+- Luồng: Docker gọi `/api -healthcheck` → `main` thấy cờ, rẽ nhánh TRƯỚC `config.Load` → `checkHealth` GET `http://127.0.0.1:$PORT/healthz` (timeout 2s) → router: `GET /healthz` nằm ngoài nhóm `requireAuth`, không gắn `rateLimitLogin` → `healthz(db)` Ping Postgres (timeout 1s) → 200 `{"status":"ok"}` hoặc 503 `{"error":"database unavailable","code":"UNAVAILABLE"}` → 200 thì exit 0, khác thì in lý do ra stderr, exit 1.
+- File: `internal/handler/health.go` (interface `pinger` + handler), `health_test.go`, `respond.go` (+`codeUnavailable`), `order.go` (`NewRouter` thêm tham số `db pinger`, các test truyền `okDB`), `cmd/api/main.go` (cờ `-healthcheck`, truyền `pool`).
+- Đã kiểm: `gofmt -l .` sạch; `go vet ./...` sạch; `go test -race -count=1 ./...` xanh; `make test-integration` xanh. Api PORT=8083: `curl -i /healthz` → 200 `{"status":"ok"}`; `PORT=8083 ./api -healthcheck` → exit 0 (cả khi `env -i`, không có DATABASE_URL/JWT_SECRET); `make smoke` PASS 13/13; `POST /healthz` → 405 JSON; tắt api → `-healthcheck` in `connection refused`, exit 1.
+- Test: ping được → 200; ping lỗi → 503 + body đúng (không lộ lỗi driver); Ping có deadline; gọi không token với limiter TỪ CHỐI mọi request vẫn ra 200/503 (không 401/429).
+- Khác spec: không tắt log của `middleware.Logger` cho `/healthz` (mỗi 5s một dòng). Muốn tắt phải tách route khỏi router có Logger, thêm code cho việc không bắt buộc. Handler không tự log lỗi khi DB sập (tránh lặp dòng mỗi 5s).
+- 3 chỗ dễ sai nhất:
+  1. Gọi `config.Load` trước khi xét `-healthcheck` → trong container healthcheck chạy không có biến bắt buộc → exit 1 mãi, api bị coi là unhealthy.
+  2. Đặt `/healthz` trong nhóm `requireAuth` hoặc sau rate limit → 401/429; hoặc kiểm Redis → Redis sập làm api unhealthy dù vẫn phục vụ được (fail-open).
+  3. Ping không có timeout (hoặc timeout ≥ 2s của client) → DB treo thì healthcheck bị cắt bởi timeout thay vì nhận 503 rõ ràng.
 
 ## T-502 | Stage 5 | assignee: worker-devops | status: todo
 **Goal**

@@ -8,6 +8,7 @@ package main
 import (
 	"context"
 	"errors"
+	"flag"
 	"fmt"
 	"log/slog"
 	"net/http"
@@ -62,11 +63,51 @@ const (
 // main chỉ gọi run và chuyển lỗi thành mã thoát 1.
 // Tách run() ra vì os.Exit thoát NGAY, bỏ qua mọi defer (vd defer pool.Close()).
 // Trong run() thì return lỗi bình thường, các defer vẫn chạy.
+//
+// Cờ -healthcheck rẽ nhánh TRƯỚC run()/config.Load: chế độ này chỉ cần PORT, không có
+// DATABASE_URL/JWT_SECRET/REDIS_URL. Nếu để config.Load chạy trước thì nó báo thiếu biến
+// và exit 1 → Docker tưởng api unhealthy dù api đang chạy tốt (lỗi dễ gặp nhất ở đây).
 func main() {
+	healthcheck := flag.Bool("healthcheck", false, "gọi GET /healthz của api đang chạy trên PORT; 200 → exit 0, khác → exit 1 (dùng cho Docker HEALTHCHECK)")
+	flag.Parse()
+	if *healthcheck {
+		if err := checkHealth(); err != nil {
+			fmt.Fprintln(os.Stderr, "healthcheck failed:", err)
+			os.Exit(1)
+		}
+		os.Exit(0)
+	}
+
 	if err := run(); err != nil {
 		slog.Error("api stopped", "err", err)
 		os.Exit(1)
 	}
+}
+
+// checkHealth gọi GET http://127.0.0.1:$PORT/healthz (PORT mặc định 8080, giống config).
+//
+// Vì sao cần chế độ này: image distroless không có shell, curl hay wget, nên Docker
+// HEALTHCHECK không chạy được `curl -f localhost:8080/healthz`. Thứ duy nhất chạy được
+// trong container là chính binary /api, nên ta cho binary tự làm HTTP client.
+//
+// Dùng 127.0.0.1 thay vì "localhost": tránh phụ thuộc /etc/hosts và việc localhost có thể
+// phân giải ra ::1 (IPv6). Timeout 2s < timeout 3s của Docker healthcheck, để tiến trình
+// tự thoát với lý do rõ ràng thay vì bị Docker giết. Không 200 (vd 503 khi DB sập) → lỗi.
+func checkHealth() error {
+	port := os.Getenv("PORT")
+	if port == "" {
+		port = "8080"
+	}
+	client := &http.Client{Timeout: 2 * time.Second}
+	resp, err := client.Get("http://127.0.0.1:" + port + "/healthz")
+	if err != nil {
+		return err // vd "connection refused" khi api chưa chạy/đã tắt
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return fmt.Errorf("GET /healthz trả %s", resp.Status)
+	}
+	return nil
 }
 
 // run dựng server, chạy tới khi nhận SIGINT (Ctrl+C) / SIGTERM (docker stop, kill) rồi tắt êm.
@@ -122,7 +163,7 @@ func run() error {
 	// "/" còn giúp route lạ (vd /abc) đi vào NotFound JSON của handler thay vì 404 dạng text.
 	// KHÔNG thêm middleware.RealIP: nó ghi đè RemoteAddr bằng X-Forwarded-For do client tự
 	// đặt được, rate limit login theo IP sẽ bị qua mặt (xem handler/ratelimit.go).
-	r.Mount("/", handler.NewRouter(orders, repo, tokens, limiter))
+	r.Mount("/", handler.NewRouter(orders, repo, tokens, limiter, pool))
 
 	srv := &http.Server{
 		Addr:    ":" + cfg.Port,
