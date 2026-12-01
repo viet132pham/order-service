@@ -17,11 +17,14 @@ POSTGRES_PORT ?= 5432
 DATABASE_URL ?= postgres://order:order@localhost:5432/orders?sslmode=disable
 TEST_DATABASE_URL ?= postgres://order:order@localhost:5432/orders_test?sslmode=disable
 PORT ?= 8080
+# Khóa ký JWT, giống .env.example: CHỈ cho dev, ≥ 32 byte (ngắn hơn thì api từ chối khởi động).
+# Production không dùng Makefile này mà truyền JWT_SECRET tự sinh (openssl rand -hex 32).
+JWT_SECRET ?= dev-only-jwt-secret-change-me-0123456789abcdef
 
 # export: đưa biến make thành biến môi trường cho lệnh con (go run, docker compose...).
 # CỐ Ý không export TEST_DATABASE_URL: nếu export thì `make test` cũng chạy test tích hợp
 # và fail khi DB chưa bật. Chỉ target test-integration truyền biến này.
-export POSTGRES_USER POSTGRES_PASSWORD POSTGRES_DB POSTGRES_PORT DATABASE_URL PORT
+export POSTGRES_USER POSTGRES_PASSWORD POSTGRES_DB POSTGRES_PORT DATABASE_URL PORT JWT_SECRET
 
 # .PHONY: báo cho make biết đây là tên lệnh, không phải tên file.
 # Nếu lỡ có file tên "test" trong thư mục, make vẫn chạy target test.
@@ -31,7 +34,7 @@ export POSTGRES_USER POSTGRES_PASSWORD POSTGRES_DB POSTGRES_PORT DATABASE_URL PO
 
 # ---- Go ----
 
-# run: chạy HTTP API (cmd/api); DATABASE_URL, PORT lấy từ .env đã export ở trên
+# run: chạy HTTP API (cmd/api); DATABASE_URL, PORT, JWT_SECRET lấy từ .env đã export ở trên
 run:
 	go run ./cmd/api
 
@@ -51,7 +54,7 @@ vet:
 lint:
 	go vet ./...
 
-# smoke: gọi thử 4 endpoint vào API đang chạy (chạy `make run` ở terminal khác trước)
+# smoke: chạy luồng register → login → orders (có token) vào API đang chạy (chạy `make run` ở terminal khác trước)
 smoke:
 	bash scripts/smoke.sh
 
