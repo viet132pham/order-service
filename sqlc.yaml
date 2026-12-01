@@ -1,0 +1,24 @@
+# sqlc: đọc schema (từ migrations) + câu SQL (queries/), sinh code Go có kiểu chặt chẽ.
+# Lợi ích: viết SQL thật (không ORM), sai tên cột/sai kiểu thì lỗi lúc `sqlc generate`,
+# không đợi tới lúc chạy. Chạy: `sqlc generate` (hoặc `make sqlc`).
+# Code sinh ra ở internal/db/ ĐƯỢC commit để build không cần cài sqlc. KHÔNG sửa tay:
+# lần generate sau sẽ ghi đè. Muốn đổi thì sửa queries/*.sql hoặc file này rồi generate lại.
+version: "2"
+sql:
+  - engine: "postgresql"
+    # sqlc đọc các file *.up.sql trong migrations/ để biết bảng/cột (bỏ qua *.down.sql).
+    schema: "migrations/"
+    queries: "queries/"
+    gen:
+      go:
+        package: "db"
+        out: "internal/db"
+        sql_package: "pgx/v5"
+        # Không sinh json tag: struct của sqlc không trả thẳng ra API; repository tự
+        # chuyển sang repository.Order (để API không đổi khi schema DB đổi).
+        emit_json_tags: false
+        overrides:
+          # Mặc định pgx/v5 sinh pgtype.Timestamptz (có cờ Valid cho NULL). Cột của mình
+          # đều NOT NULL, nên dùng thẳng time.Time cho gọn.
+          - db_type: "timestamptz"
+            go_type: "time.Time"

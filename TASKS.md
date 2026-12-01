@@ -428,7 +428,7 @@ Luồng chạy:
 - CỐ Ý không export `TEST_DATABASE_URL`: nếu export thì `make test` cũng chạy test tích hợp và fail khi DB chưa bật. Đừng gộp vào dòng `export`.
 - `migrate down` thiếu số `1` sẽ hỏi để lùi TẤT CẢ migration (mất bảng). Thiếu `-count=1` thì Go dùng kết quả test cache, DB đổi mà test không chạy lại.
 
-## T-203 | Stage 2 | assignee: worker-backend | status: todo
+## T-203 | Stage 2 | assignee: worker-backend | status: review
 **Goal**
 Migration đầu tiên (golang-migrate, đánh số tuần tự):
 - `migrations/000001_create_orders.up.sql`: 2 bảng + CHECK + 2 index đúng như mục "Schema" và "Index" ở trên.
@@ -442,9 +442,31 @@ Migration đầu tiên (golang-migrate, đánh số tuần tự):
 - `migrate up`, `migrate down 1`, `migrate up` trên DB trống đều chạy không lỗi.
 - Trong psql: INSERT đơn có `status='done'` hoặc `total=-1` bị CHECK chặn; xóa một đơn thì items bị xóa theo (CASCADE).
 - `EXPLAIN SELECT * FROM orders WHERE user_id = 1 ORDER BY created_at DESC, id DESC LIMIT 20;` sau khi `SET enable_seqscan = off;` thấy `Index Scan using orders_user_created_idx` và KHÔNG có node `Sort`. Dán kết quả EXPLAIN vào Review note. (Bảng ít dòng thì Postgres vẫn chọn quét cả bảng vì rẻ hơn, nên mới cần `enable_seqscan = off` để kiểm tra.)
-**Review note**: (worker ghi)
+**Review note** (worker-backend):
+Luồng chạy:
+1. `migrate -path migrations -database "$DATABASE_URL" up` đọc bảng `schema_migrations` để biết đang ở version nào, chạy các file `*.up.sql` chưa chạy theo số thứ tự, rồi ghi version mới (ở đây là 1).
+2. File up tạo `orders` (IDENTITY `GENERATED ALWAYS`, CHECK cho `user_id`, `status`, `total`), rồi `order_items` (FK `ON DELETE CASCADE`, CHECK cho `product_id`, `quantity`, `price`), rồi 2 index.
+3. `migrate ... down 1` chạy file down: `DROP TABLE order_items` trước (vì có FK trỏ tới `orders`), rồi `orders`. Index bị xóa theo bảng.
+4. golang-migrate chạy mỗi file trong một transaction; DDL của Postgres rollback được, nên lỗi giữa file thì không để lại bảng dở.
+Đã kiểm tra (Postgres 17 chạy tạm bằng `docker run`, cổng 127.0.0.1:55432, vì T-201 chưa merge):
+- `migrate up` → `down 1` → `up` → `version` = 1, không lỗi.
+- `status='done'`, `total=-1`, `user_id=0`, item `quantity=0` đều bị CHECK chặn. INSERT tự ghi `id` bị chặn (`GENERATED ALWAYS`). Đơn có 2 item, xóa đơn → còn 0 item (CASCADE).
+- EXPLAIN (bảng có 20.000 đơn / 200 user, đã `ANALYZE`, `SET enable_seqscan = off`):
+```
+ Limit  (cost=0.29..64.79 rows=20 width=48)
+   ->  Index Scan using orders_user_created_idx on orders  (cost=0.29..326.02 rows=101 width=48)
+         Index Cond: (user_id = 1)
+```
+  Không có node `Sort`. Không `SET` gì Postgres cũng chọn đúng plan này khi có dữ liệu.
+- Lưu ý cho lead: trên bảng TRỐNG, chỉ `enable_seqscan = off` thì Postgres chọn `Bitmap Index Scan` + `Sort` (bitmap scan không giữ thứ tự index). Phải thêm `SET enable_bitmapscan = off` mới ra `Index Scan` không `Sort`. Bản kiểm tra trong Done khi nên có thêm dòng này, hoặc chạy trên bảng có dữ liệu.
 
-## T-204 | Stage 2 | assignee: worker-backend | status: todo
+3 chỗ dễ sai nhất:
+1. Sửa file migration đã chạy ở máy khác (hoặc đã lên production) → các DB lệch schema mà `schema_migrations` vẫn ghi cùng version. Đổi schema = tạo file mới `000002_...`.
+2. Quên index trên `order_items.order_id`: Postgres không tự tạo index cho FK, lấy items và CASCADE khi xóa đơn đều phải quét cả bảng.
+3. File down sai thứ tự (`orders` trước) → lỗi phụ thuộc; hoặc dùng `DROP ... CASCADE` để "chữa" → âm thầm xóa luôn thứ phụ thuộc khác. Một migration lỗi giữa chừng mà không nằm trong transaction sẽ để version ở trạng thái `dirty`, phải `migrate force N` sau khi sửa tay.
+
+
+## T-204 | Stage 2 | assignee: worker-backend | status: review
 **Goal**
 Cấu hình sqlc và viết câu SQL:
 - `sqlc.yaml`: engine postgresql, schema = `migrations/`, queries = `queries/`, sinh Go ra `internal/db` (package `db`), `sql_package: pgx/v5`, `emit_json_tags: false` (struct sinh ra không trả thẳng ra API; repository tự chuyển sang `repository.Order`).
@@ -455,9 +477,26 @@ Cấu hình sqlc và viết câu SQL:
 **File KHÔNG được sửa**: `migrations/**` (của T-203), `internal/repository/**`, `internal/handler/**`, `cmd/**`, `Makefile`
 **Phụ thuộc**: T-203.
 **Done khi**: `sqlc generate` không lỗi và chạy lại không đổi file nào (`git status` sạch); `go build ./...` và `go vet ./...` sạch.
-**Review note**: (worker ghi)
+**Review note** (worker-backend):
+Luồng chạy:
+1. `sqlc generate` đọc `sqlc.yaml` → đọc schema từ `migrations/*.up.sql` (bỏ qua file down) → đọc các câu trong `queries/orders.sql`.
+2. Mỗi câu có dòng `-- name: Tên :one|:many|:exec` → sinh một hàm Go có tham số/kết quả đúng kiểu cột. Sai tên cột → lỗi ngay lúc generate.
+3. Kết quả trong `internal/db/`: `models.go` (struct `Order`, `OrderItem` theo bảng, không json tag), `orders.sql.go` (7 hàm), `db.go` (`Queries`, `New(DBTX)`, `WithTx(tx)`).
+4. `DBTX` là interface có `Exec/Query/QueryRow`: cả `pgxpool.Pool` lẫn `pgx.Tx` đều thỏa, nên cùng một bộ hàm chạy được trong hoặc ngoài transaction (`q.WithTx(tx)`).
+5. `timestamptz` được override sang `time.Time` (cột đều NOT NULL), thay vì `pgtype.Timestamptz`.
+6. `ListItemsByOrderIDs` nhận `[]int64`, gửi cả mảng trong MỘT câu `= ANY($1::bigint[])` (tránh N+1).
+Đã kiểm tra: `sqlc generate` không lỗi; generate lần 2 → `diff -r` không khác; `go build ./...`, `go vet ./...`, `gofmt -l .` sạch.
+Quyết định cần lead biết:
+- **pgx v5.8.0**, không dùng bản mới nhất: pgx v5.9.0 trở lên khai báo `go 1.25`, `go get` sẽ tự nâng `go.mod` lên 1.25 và tải toolchain mới, trái với môi trường Go 1.24 trong CLAUDE.md. Lệnh chạy với `GOTOOLCHAIN=local` để chặn việc tự nâng. Nâng Go thì nâng pgx theo.
+- **`LIMIT/OFFSET` ép `::bigint`**: không ép thì sqlc sinh `int32`; handler cho `offset` tới `MaxInt`, ép xuống int32 bị tràn thành số âm → Postgres lỗi → 500 thay vì `[]`.
 
-## T-205 | Stage 2 | assignee: worker-backend | status: todo
+3 chỗ dễ sai nhất:
+1. Sửa tay file trong `internal/db/` → lần `sqlc generate` sau ghi đè mất. Phải sửa `queries/*.sql` hoặc `sqlc.yaml` rồi generate lại.
+2. Đổi migration mà quên generate lại → code Go lệch schema, chỉ lỗi lúc chạy. Sau mỗi migration mới phải `sqlc generate` và commit cả `internal/db/`.
+3. `GetOrderStatusForUpdate` gọi ngoài transaction (qua pool) → khóa `FOR UPDATE` nhả ngay khi câu lệnh xong, không bảo vệ gì. Phải gọi qua `q.WithTx(tx)`.
+
+
+## T-205 | Stage 2 | assignee: worker-backend | status: review
 **Goal**
 `PostgresRepository` cài `OrderRepository` bằng `pgxpool.Pool` + code sqlc. Làm đúng các mục "Transaction", "Truy vấn", "Thời gian" ở trên:
 - `NewPostgresRepository(pool *pgxpool.Pool)`; có dòng `var _ OrderRepository = (*PostgresRepository)(nil)`.
@@ -476,9 +515,31 @@ Cấu hình sqlc và viết câu SQL:
 - `go test -race ./...` KHÔNG có `TEST_DATABASE_URL`: xanh, test Postgres hiện SKIP.
 - `make test-integration`: xanh, test Postgres chạy thật (không SKIP; kiểm tra bằng `-v`).
 - `gofmt`, `go vet` sạch.
-**Review note**: (worker ghi)
+**Review note** (worker-backend):
+Luồng chạy:
+1. `NewPostgresRepository(pool)` giữ `pool` (để mở transaction) và `db.New(pool)` (hàm sqlc chạy ngoài transaction).
+2. `Create`: `Begin` → `defer tx.Rollback` → `CreateOrder` (DB tự sinh id, created_at) → `CreateOrderItem` từng item → `Commit`. Item nào lỗi (CHECK) thì return, defer rollback luôn cả dòng `orders`.
+3. `GetByID`: `GetOrder` (`pgx.ErrNoRows` → `ErrNotFound`) → `ListItemsByOrderIDs([id])`.
+4. `List`: offset âm → 0, limit ≤ 0 → `[]` (giống bản in-memory) → `ListOrders` (mới nhất trước) → MỘT câu `ListItemsByOrderIDs(ids)` → gom theo `order_id` → luôn trả `[]`, mỗi đơn đủ items. Tổng 2 câu SQL/trang (không N+1).
+5. `UpdateStatus`: `Begin` → `GetOrderStatusForUpdate` (khóa dòng; không có → `ErrNotFound`) → `CanTransition` sai → `ErrInvalidTransition` bọc `%w`, format `paid to paid` giống in-memory → `UpdateOrderStatus` → lấy items trong cùng tx → `Commit`.
+6. `toOrder` gọi `.UTC()` cho `CreatedAt/UpdatedAt` và đổi items nil → `[]`.
+7. Test: `repotest_test.go` chứa bộ test chung `runRepositoryTests(t, newRepo)` (9 nhóm: tạo/lấy, not found, sao chép items, thứ tự items + items đúng đơn, phân trang, UTC, 16 cặp trạng thái, not found khi đổi, 50 goroutine). `memory_test.go` và `postgres_test.go` cùng gọi bộ này. Bản Postgres `TRUNCATE ... RESTART IDENTITY CASCADE` trước mỗi lần tạo repo.
+Đã kiểm tra:
+- Không có `TEST_DATABASE_URL`: `go test -race ./...` xanh, 3 test Postgres SKIP.
+- Có `TEST_DATABASE_URL` (Postgres 17 tạm bằng `docker run`, đã `migrate up` orders_test): `go test -race -count=1 -v ./internal/repository/` → mọi test Postgres PASS, không SKIP; chạy thêm với `TZ=Asia/Ho_Chi_Minh` vẫn PASS. CHƯA chạy được `make test-integration` vì T-202 chưa merge; lệnh tương đương đã chạy là `migrate up` trên orders_test + `TEST_DATABASE_URL=... go test -race -count=1 ./...`.
+- Thử phá code để chắc test có tác dụng: bỏ `FOR UPDATE` → test đồng thời FAIL ("2 thành công, 0 xung đột"); bỏ `.UTC()` + TZ +07 → `TimesAreUTC` FAIL; `CreateOrder` chạy ngoài tx → test rollback FAIL ("còn 1 đơn"). Đã khôi phục.
+- `gofmt -l .`, `go vet ./...` sạch.
+Lệch so với mô tả task (cần lead xem):
+- **Test `FOR UPDATE` dùng 2 goroutine cùng sang `paid`, không phải `paid` + `cancelled`.** Với cặp paid/cancelled: nếu `paid` chạy trước thì `paid → cancelled` là chuyển HỢP LỆ → cả hai thành công dù có khóa → test fail ngẫu nhiên, và không chứng minh được gì. Cùng sang `paid`: có khóa → đúng 1 thành công + 1 `ErrInvalidTransition`; không khóa → 2 thành công (đã thử, xem trên). Lặp 20 lượt cho chắc.
+- Thêm vào bộ test chung: `ItemsKeepOrder`, `TimesAreUTC`, case `offset vượt int32`.
 
-## T-206 | Stage 2 | assignee: worker-backend | status: todo
+3 chỗ dễ sai nhất:
+1. Gọi `GetOrderStatusForUpdate` qua `r.q` (pool) thay vì `qtx` → khóa nhả ngay sau câu SELECT, hai request vẫn ghi đè nhau. Mọi câu trong transaction phải đi qua `r.q.WithTx(tx)`.
+2. Quên `defer tx.Rollback(ctx)` → return lỗi giữa chừng thì transaction treo, giữ kết nối và khóa dòng tới khi kết nối bị đóng; pool cạn dần.
+3. Quên `.UTC()` → máy WSL múi +07 trả `"+07:00"` thay vì `"Z"`. Test với máy UTC sẽ không thấy lỗi, nên test `TimesAreUTC` nên chạy kèm `TZ=Asia/Ho_Chi_Minh`.
+
+
+## T-206 | Stage 2 | assignee: worker-backend | status: review
 **Goal**
 Nối Postgres vào `cmd/api/main.go` theo mục "Timeout" và "Cấu hình":
 - Đọc `DATABASE_URL` (thiếu → log + `exit 1`).
@@ -494,7 +555,26 @@ Nối Postgres vào `cmd/api/main.go` theo mục "Timeout" và "Cấu hình":
 - Không có `DATABASE_URL` → thoát mã 1 với log rõ ràng.
 - DB tắt (`make db-down`) → `make run` thoát mã 1 sau ≤ 5s, không treo.
 - `make db-up && make migrate-up && make run`, rồi `make smoke` PASS. Tắt api, bật lại: `GET /orders/{id}` của đơn vừa tạo vẫn trả 200 (dữ liệu đã nằm trong DB).
-**Review note**: (worker ghi)
+**Review note** (worker-backend):
+Luồng chạy:
+1. `main()` chỉ gọi `run()`; lỗi → log `api stopped` + `os.Exit(1)`. Tách ra vì `os.Exit` bỏ qua mọi `defer`, nếu viết thẳng trong `main` thì `defer pool.Close()` không bao giờ chạy.
+2. `run()` đọc `DATABASE_URL`; rỗng → lỗi "thiếu biến môi trường DATABASE_URL". Không lùi về in-memory, không log URL (chứa mật khẩu).
+3. `newPool`: `pgxpool.ParseConfig` → `RuntimeParams["statement_timeout"] = "5000"` → `NewWithConfig` (chưa kết nối) → `Ping` với timeout 5s; lỗi → đóng pool, trả lỗi. Thành công → log host + database + `statement_timeout_ms`, không có mật khẩu.
+4. `defer pool.Close()` → `NewPostgresRepository(pool)` → handler, router, middleware giữ nguyên Stage 1.
+5. `http.Server` giữ `WriteTimeout` 10s; hằng `statementTimeout` (5s) < `writeTimeout` (10s), chú thích giải thích quy tắc.
+Đã kiểm tra (Postgres 17 tạm bằng `docker run`, cổng 55432; T-201/T-202 chưa merge nên chưa chạy được bằng `make db-up`/`make db-down`):
+- Không có `DATABASE_URL` → exit 1, log `thiếu biến môi trường DATABASE_URL`.
+- URL sai cú pháp chứa mật khẩu → exit 1, log hiện `order:xxxxxx@...` (pgx tự che mật khẩu).
+- DB tắt (cổng đóng) → exit 1 sau 0,01s. DB không trả lời (IP không tồn tại) → exit 1 sau 5,0s (`context deadline exceeded`), không treo.
+- Chạy với DB thật: `make smoke` PASS 6/6, chạy lần 2 vẫn PASS. Tắt api, bật lại: `GET /orders/1` → 200 với đúng dữ liệu (status `paid` từ bước smoke). List `[2,1]`, mỗi đơn đủ items. `offset=3000000000` → `"data": []` (không lỗi int32).
+- statement_timeout thật: psql giữ khóa đơn 2 (`FOR UPDATE` + `pg_sleep(8)`), gọi `PATCH /orders/2/status` → `500 {"error":"internal error","code":"INTERNAL"}` sau 5,0s; log ghi `canceling statement due to statement timeout (SQLSTATE 57014)` kèm request_id. Sau đó không còn kết nối `idle in transaction` (defer Rollback đã chạy).
+- `gofmt -l .`, `go vet ./...` sạch; `go test -race ./...` xanh.
+
+3 chỗ dễ sai nhất:
+1. `defer pool.Close()` trong hàm có `os.Exit` → defer không chạy. Phải đưa logic vào `run() error`.
+2. Log/bọc lỗi kèm `DATABASE_URL` → lộ mật khẩu vào log. Chỉ log host/database; lỗi parse của pgx đã tự che mật khẩu, lỗi tự viết thì không được nối URL vào.
+3. `statement_timeout` ≥ `WriteTimeout` → server cắt kết nối trước khi handler trả 500, client chỉ thấy kết nối đứt. Đổi một trong hai mốc thì phải giữ quy tắc này (đã đặt thành hằng số cạnh nhau).
+
 
 ## T-207 | Stage 2 | assignee: worker-devops | status: todo
 **Goal**
