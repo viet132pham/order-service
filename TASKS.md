@@ -31,7 +31,7 @@ Khởi tạo Go module và hai điểm vào chương trình (entrypoint), chưa 
 - `go vet ./...` sạch.
 **Review note**: (lead ghi)
 
-## T-002 | Stage 0 | assignee: worker-devops | status: todo
+## T-002 | Stage 0 | assignee: worker-devops | status: review
 **Goal**
 Tạo `.gitignore` cho Go và `Makefile` với các target:
 - `run` → `go run ./cmd/api`
@@ -46,16 +46,40 @@ Mỗi target có một dòng chú thích tiếng Việt. Khai báo `.PHONY`.
 **File KHÔNG được sửa**: `go.mod`, `cmd/**`, `internal/**`, `README.md`, `TASKS.md`
 **Phụ thuộc**: cần T-001 đã merge vào main để kiểm tra `make run`. Viết trước được, kiểm tra sau khi `git merge main`.
 **Done khi**: `make run`, `make worker`, `make test`, `make vet`, `make lint` đều chạy không lỗi.
-**Review note**: (lead ghi)
+**Review note** (worker-devops):
+Luồng chạy:
+1. Gõ `make <target>`, make đọc `Makefile` ở thư mục hiện tại và tìm target trùng tên.
+2. `.PHONY` báo đó là lệnh chứ không phải file, nên make luôn chạy (kể cả khi có file tên `test`).
+3. make chạy từng dòng lệnh (thụt bằng TAB) trong một shell riêng; lệnh trả mã lỗi ≠ 0 thì make dừng và báo lỗi.
+4. `run`/`worker` → `go run` biên dịch tạm và chạy `cmd/api` / `cmd/worker`.
+5. `test`/`vet` chạy trên `./...` = mọi package trong module; `lint` tạm gọi `go vet` (Stage 7 đổi sang golangci-lint).
+6. `.gitignore` khiến git bỏ qua `/bin/`, `*.out`, `coverage*`, `.env`, file IDE khi `git add`.
+Đã kiểm tra: cả 5 target chạy OK trên một module giả có `cmd/api`, `cmd/worker`. Trong repo thật chỉ chạy được sau khi T-001 merge vào main
+(hiện chưa có `go.mod` → `go vet ./...` báo "directory prefix . does not contain main module").
+3 chỗ dễ sai nhất:
+- Thụt lệnh bằng dấu cách thay vì TAB → lỗi `missing separator` (editor hay tự đổi TAB thành space).
+- `.gitignore` chỉ có tác dụng với file CHƯA được track; `.env` lỡ commit rồi thì phải `git rm --cached .env` và đổi secret.
+- `coverage*` không có `/` nên khớp ở mọi thư mục; `/bin/` có `/` đầu nên chỉ khớp ở gốc repo — đặt sai dấu `/` sẽ bỏ sót hoặc bỏ nhầm file.
 
-## T-003 | Stage 0 | assignee: worker-devops | status: todo
+## T-003 | Stage 0 | assignee: worker-devops | status: review
 **Goal**
 `README.md` ngắn: mục tiêu dự án (1 đoạn), stack dự kiến, cách chạy hiện tại (`make run`, `make test`), các mục để trống chờ điền ở stage sau: "Kiến trúc", "Quyết định thiết kế", "Chưa làm / định hướng".
 
 **File được sửa**: `README.md`
 **File KHÔNG được sửa**: mọi file khác
 **Done khi**: README hiển thị đúng trên GitHub/VS Code preview, lệnh trong README chạy được.
-**Review note**: (lead ghi)
+**Review note** (worker-devops):
+Luồng chạy:
+1. GitHub/VS Code render `README.md` bằng Markdown: `#` là tiêu đề, `|` là bảng, ``` là khối code.
+2. Người đọc xem đoạn mục tiêu → bảng stack → mục "Cách chạy".
+3. Lệnh trong "Cách chạy" là các target của Makefile (T-002), nên README và Makefile phải khớp tên.
+4. Ba mục "Kiến trúc", "Quyết định thiết kế", "Chưa làm / định hướng" để trống, stage sau điền.
+5. T-105 sẽ thêm ví dụ curl vào mục "Cách chạy".
+Đã kiểm tra: các lệnh `make ...` trong README đều có trong Makefile (`make -n` in đúng lệnh). Chạy thật cần T-001.
+3 chỗ dễ sai nhất:
+- README ghi lệnh/target không còn tồn tại khi Makefile đổi → người mới làm theo bị lỗi; sửa Makefile thì sửa README cùng lúc.
+- Stack ghi những thứ chưa làm dễ bị hỏi vặn khi phỏng vấn; bảng ghi rõ là "dự kiến", cần cập nhật theo tiến độ thật.
+- Khối code thiếu dấu ``` đóng → toàn bộ phần dưới bị render thành code.
 
 ---
 

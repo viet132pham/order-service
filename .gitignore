@@ -1,0 +1,15 @@
+# Binary build ra (go build -o bin/...)
+/bin/
+
+# Output test / coverage (go test -coverprofile=coverage.out)
+*.out
+coverage*
+
+# Biến môi trường local: chứa secret (DB password, JWT key) — KHÔNG commit
+.env
+
+# File của IDE / hệ điều hành
+.idea/
+.vscode/
+*.swp
+.DS_Store
