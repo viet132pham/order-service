@@ -78,11 +78,14 @@ func (r *MemoryRepository) GetByID(_ context.Context, id int64) (Order, error) {
 	return cloneOrder(o), nil
 }
 
-// List trả các đơn theo ID tăng dần, bỏ qua offset đơn đầu, lấy tối đa limit đơn.
+// List trả các đơn mới nhất trước (created_at DESC, id DESC), bỏ qua offset đơn đầu,
+// lấy tối đa limit đơn.
 //
+// ID được cấp tăng dần trong cùng một Lock với CreatedAt, nên ID lớn hơn = tạo sau
+// (hoặc cùng lúc) → sắp theo ID giảm dần là đủ, đúng thứ tự created_at DESC, id DESC.
 // Map không có thứ tự, nên không duyệt map. Vì repo không có hàm xóa, ID luôn liền
-// nhau từ 1 đến lastID, nên đơn thứ offset+1 có ID = offset+1 → duyệt thẳng theo ID,
-// chỉ tốn đúng limit bước.
+// nhau từ 1 đến lastID, nên đơn thứ offset+1 (tính từ mới nhất) có ID = lastID-offset
+// → duyệt lùi từ đó về 1, chỉ tốn đúng limit bước.
 // ponytail: dựa vào việc không có Delete; nếu thêm Delete thì phải gom key rồi sort.
 func (r *MemoryRepository) List(_ context.Context, limit, offset int) ([]Order, error) {
 	r.mu.RLock()
@@ -93,7 +96,8 @@ func (r *MemoryRepository) List(_ context.Context, limit, offset int) ([]Order, 
 	}
 	// Khởi tạo slice rỗng (không phải nil) để khi trả JSON ra là [] chứ không phải null.
 	result := []Order{}
-	for id := int64(offset) + 1; id <= r.lastID && len(result) < limit; id++ {
+	// offset >= lastID thì id bắt đầu <= 0, vòng lặp không chạy → trả [].
+	for id := r.lastID - int64(offset); id >= 1 && len(result) < limit; id-- {
 		result = append(result, cloneOrder(r.orders[id]))
 	}
 	return result, nil

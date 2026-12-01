@@ -97,7 +97,9 @@ type OrderRepository interface {
 	// GetByID lấy đơn theo id. Không có → ErrNotFound.
 	GetByID(ctx context.Context, id int64) (Order, error)
 
-	// List trả tối đa limit đơn, bỏ qua offset đơn đầu, sắp theo ID tăng dần.
+	// List trả tối đa limit đơn, bỏ qua offset đơn đầu, sắp mới nhất trước
+	// (created_at DESC, id DESC). id DESC là khóa phụ: hai đơn trùng created_at vẫn có
+	// thứ tự cố định, nên phân trang không lặp và không sót đơn.
 	// Không còn đơn nào → slice rỗng, không phải lỗi.
 	List(ctx context.Context, limit, offset int) ([]Order, error)
 

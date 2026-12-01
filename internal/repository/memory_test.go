@@ -71,7 +71,7 @@ func TestCreateCopiesItems(t *testing.T) {
 	}
 }
 
-// TestListPagination: 5 đơn, kiểm tra nhiều cặp limit/offset.
+// TestListPagination: 5 đơn (id 1..5), mới nhất trước, kiểm tra nhiều cặp limit/offset.
 func TestListPagination(t *testing.T) {
 	ctx := context.Background()
 	repo := NewMemoryRepository()
@@ -84,12 +84,12 @@ func TestListPagination(t *testing.T) {
 		limit, offset int
 		wantIDs       []int64
 	}{
-		{"trang đầu", 2, 0, []int64{1, 2}},
-		{"trang giữa", 2, 2, []int64{3, 4}},
-		{"trang cuối thiếu", 2, 4, []int64{5}},
+		{"trang đầu", 2, 0, []int64{5, 4}},
+		{"trang giữa", 2, 2, []int64{3, 2}},
+		{"trang cuối thiếu", 2, 4, []int64{1}},
 		{"offset vượt quá", 2, 10, []int64{}},
-		{"limit lớn hơn tổng", 100, 0, []int64{1, 2, 3, 4, 5}},
-		{"offset âm coi như 0", 1, -3, []int64{1}},
+		{"limit lớn hơn tổng", 100, 0, []int64{5, 4, 3, 2, 1}},
+		{"offset âm coi như 0", 1, -3, []int64{5}},
 		{"limit 0", 0, 0, []int64{}},
 	}
 	for _, tt := range tests {
