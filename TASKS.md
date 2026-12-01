@@ -105,6 +105,11 @@ Thiết kế chung cho Stage 1 (lead quyết, worker làm theo):
 - Tiền lưu bằng **int64 đơn vị nhỏ nhất (VND)**, không dùng float (float sai số khi cộng tiền).
 - Status: `pending`, `paid`, `shipped`, `cancelled`. Chuyển hợp lệ: pending→paid, pending→cancelled, paid→shipped, paid→cancelled. Còn lại trả 409.
 - Phân trang: `?limit=&offset=`, limit mặc định 20, offset mặc định 0.
+- Thứ tự danh sách (CHỐT): **mới nhất trước**, tương đương `ORDER BY created_at DESC, id DESC`.
+  - `id DESC` là khóa phụ: hai đơn trùng `created_at` vẫn có thứ tự cố định, nên phân trang không lặp và không sót đơn.
+  - In-memory (Stage 1): ID cấp tăng dần trong cùng một Lock, nên sắp theo `id` giảm dần là đủ; duyệt từ `lastID - offset` lùi về 1.
+  - Postgres (Stage 2): câu SQL phải dùng đúng `ORDER BY created_at DESC, id DESC`. Index cho list theo user: `(user_id, created_at DESC, id DESC)`.
+  - ponytail: phân trang bằng offset sẽ chậm dần khi offset lớn (DB vẫn phải đọc qua các dòng bị bỏ). Khi cần thì đổi sang keyset (`WHERE (created_at, id) < ($1, $2)`).
 
 ### Định dạng response (CHỐT, T-102/T-103/T-105 làm theo đúng mục này)
 
@@ -139,10 +144,10 @@ Object lỗi (mọi lỗi đều dùng format này, không có field khác):
 |---|---|---|
 | `POST /orders` | 201 + object order (`status` = `pending`, `total` do server tính) | 400 `VALIDATION_ERROR` (JSON sai cú pháp, field lạ, body > 1MB, `user_id <= 0`, không có item, `quantity <= 0`, `price < 0`) |
 | `GET /orders/{id}` | 200 + object order | 400 `VALIDATION_ERROR` (id không phải số nguyên dương); 404 `NOT_FOUND` |
-| `GET /orders?limit=&offset=` | 200 + `{"data":[order...],"limit":n,"offset":n}`, sắp theo `id` tăng dần | 400 `VALIDATION_ERROR` (limit không phải số, `< 1` hoặc `> 100`; offset không phải số hoặc `< 0`) |
+| `GET /orders?limit=&offset=` | 200 + `{"data":[order...],"limit":n,"offset":n}`, mới nhất trước (xem "Thứ tự danh sách") | 400 `VALIDATION_ERROR` (limit không phải số, `< 1` hoặc `> 100`; offset không phải số hoặc `< 0`) |
 | `PATCH /orders/{id}/status` body `{"status":"paid"}` | 200 + object order đã cập nhật | 400 `VALIDATION_ERROR` (id sai, JSON sai, status không thuộc 4 giá trị); 404 `NOT_FOUND`; 409 `INVALID_TRANSITION` (status hợp lệ nhưng không được chuyển, kể cả chuyển sang chính nó) |
 | Route không tồn tại / sai method | — | 404 `NOT_FOUND` / 405 `METHOD_NOT_ALLOWED` (gán `r.NotFound`, `r.MethodNotAllowed` của chi trong `Routes()`, T-103) |
-| Lỗi không lường trước | — | 500 `INTERNAL`, `error` chỉ ghi "internal error", KHÔNG lộ chi tiết lỗi; chi tiết ghi vào log |
+| Lỗi không lường trước | — | 500 `INTERNAL`, `error` là một câu chung chung cố định (vd "internal server error"), KHÔNG lộ chi tiết lỗi; chi tiết ghi vào log |
 
 Ngoại lệ đã biết: panic bị `middleware.Recoverer` của chi bắt và trả 500 dạng text, không phải JSON. Chấp nhận ở Stage 1, xem lại ở Stage 7b.
 - Chưa có tầng `service`: logic còn ít, thêm ở Stage 2 khi có transaction. Validate viết tay, không dùng thư viện validator.
@@ -226,3 +231,23 @@ Thêm target `smoke` vào Makefile. Cập nhật README: mục "Cách chạy" c�
 
 ## Ghi chú quy trình
 - Mâu thuẫn trong TASKS.md cũ: "đổi status thành review" nhưng TASKS.md lại nằm trong "File KHÔNG được sửa". Lỗi của lead, đã sửa bằng quy ước ở đầu file.
+
+## Review T-101 (worker-backend, commit 464d503) — CHANGES REQUESTED (sửa nhỏ)
+- Done khi: test bao đủ 4 ý; `go test -race` xanh trên bản gộp main + 2 nhánh. ĐẠT theo spec CŨ.
+- Tốt: `cloneOrder` chống chia sẻ slice và có test riêng; đọc/kiểm tra/ghi trong một Lock; `var _ OrderRepository = ...`; test đủ 16 cặp trạng thái; slice rỗng thay vì nil.
+- Thêm `ErrInvalidTransition`, `Status.Valid()`, json tag ngoài mô tả task: hợp lý, chấp nhận.
+- PHẢI SỬA vì spec vừa chốt thứ tự **mới nhất trước**:
+  1. `MemoryRepository.List`: duyệt từ `lastID - offset` lùi về 1, lấy tối đa `limit` đơn.
+  2. Chú thích của `List` trong interface (`order.go`) và trong `memory.go`: đổi "ID tăng dần" thành "mới nhất trước (created_at DESC, id DESC)".
+  3. `TestListPagination`: với 5 đơn, kết quả mong đợi đổi thành trang đầu `{5,4}`, trang giữa `{3,2}`, trang cuối `{1}`, limit 100 `{5,4,3,2,1}`, offset âm `{5}`.
+- Sửa trong file của T-101, commit riêng, đổi status lại thành `review`.
+
+## Review T-102 (worker-backend, commit 9bf0061) — CHANGES REQUESTED (1 dòng)
+- Done khi: test kiểm tra đủ status, Content-Type, body đúng 2 field; có thêm test Marshal lỗi → 500. ĐẠT.
+- Tốt: Marshal trước rồi mới `WriteHeader`; body 500 viết sẵn thành byte.
+- PHẢI SỬA: spec đã thêm mã `METHOD_NOT_ALLOWED` (405). Thêm hằng `codeMethodNotAllowed` vào `respond.go` (và một dòng vào test table) để T-103 dùng, không gõ chuỗi tay.
+
+## Review T-105 (worker-devops, commit 62487eb) — APPROVE CODE, chưa xong Done khi
+- Code: `set -euo pipefail`, `trap` xóa file tạm, `|| fail` sau curl, `jq -e`: tốt. `bash -n` OK. Makefile và README đúng phạm vi.
+- Khớp spec response đã chốt (object thẳng, list bọc, lỗi `{error, code}`). Thứ tự mới nhất trước không ảnh hưởng (bước 3 chỉ kiểm tra `length >= 1`).
+- Done khi CHƯA kiểm được: cần chạy `make run` + `make smoke` với API thật sau khi T-104 merge. Giữ status `review` đến lúc đó.
