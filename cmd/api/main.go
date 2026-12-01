@@ -19,10 +19,13 @@ import (
 	"github.com/go-chi/chi/v5"
 	"github.com/go-chi/chi/v5/middleware"
 	"github.com/jackc/pgx/v5/pgxpool"
+	"github.com/redis/go-redis/v9"
 
 	"github.com/viet132pham/order-service/internal/auth"
+	"github.com/viet132pham/order-service/internal/cache"
 	"github.com/viet132pham/order-service/internal/config"
 	"github.com/viet132pham/order-service/internal/handler"
+	"github.com/viet132pham/order-service/internal/ratelimit"
 	"github.com/viet132pham/order-service/internal/repository"
 )
 
@@ -41,6 +44,21 @@ const (
 	shutdownTimeout = 10 * time.Second
 )
 
+// Redis.
+const (
+	// redisKeyPrefix đứng đầu mọi key của service này (cache, rate limit), để nhiều service
+	// dùng chung một Redis không đè key của nhau, và dễ tìm bằng `redis-cli --scan --pattern 'order-service:*'`.
+	redisKeyPrefix = "order-service:"
+	// loginLimitPerMinute: số lần gọi POST /auth/login tối đa mỗi phút mỗi IP.
+	loginLimitPerMinute = 10
+	// Timeout từng lệnh Redis. Mặc định của go-redis (dial 5s, thử dial 5 lần, retry lệnh 3 lần)
+	// khi Redis treo (máy chết, mạng rớt gói) có thể làm một request chờ cả phút, vượt
+	// writeTimeout → client bị cắt kết nối. Cache/limiter đều fail-open, nên thà lỗi nhanh rồi
+	// đọc DB còn hơn chờ: mỗi lệnh tối đa ~1s, GET + SET cache < writeTimeout.
+	redisDialTimeout = 1 * time.Second
+	redisIOTimeout   = 500 * time.Millisecond
+)
+
 // main chỉ gọi run và chuyển lỗi thành mã thoát 1.
 // Tách run() ra vì os.Exit thoát NGAY, bỏ qua mọi defer (vd defer pool.Close()).
 // Trong run() thì return lỗi bình thường, các defer vẫn chạy.
@@ -54,12 +72,12 @@ func main() {
 // run dựng server, chạy tới khi nhận SIGINT (Ctrl+C) / SIGTERM (docker stop, kill) rồi tắt êm.
 //
 // Graceful shutdown (tắt êm): ngừng nhận request mới, đợi request đang chạy xong (tối đa
-// shutdownTimeout), rồi mới đóng pool DB. Thứ tự server TRƯỚC, DB SAU: đóng DB trước thì
-// request đang chạy dở gặp lỗi "pool closed" → 500.
+// shutdownTimeout), rồi mới đóng Redis và pool DB. Thứ tự: HTTP server → Redis → Postgres.
+// Server TRƯỚC: đóng DB/Redis trước thì request đang chạy dở gặp lỗi "pool closed" → 500.
 // Không có bước này thì `docker stop` / deploy bản mới cắt ngang request đang xử lý.
 func run() error {
-	// config.Load kiểm tra DATABASE_URL, JWT_SECRET (bắt buộc) và báo hết lỗi một lần.
-	// KHÔNG log cfg: chứa mật khẩu DB và JWT secret.
+	// config.Load kiểm tra DATABASE_URL, JWT_SECRET, REDIS_URL (bắt buộc) và báo hết lỗi một lần.
+	// KHÔNG log cfg: chứa mật khẩu DB, mật khẩu Redis và JWT secret.
 	cfg, err := config.Load()
 	if err != nil {
 		return fmt.Errorf("cấu hình không hợp lệ (xem .env.example):\n%w", err)
@@ -78,8 +96,19 @@ func run() error {
 	// trước rồi; Close gọi hai lần vẫn an toàn (bên trong dùng sync.Once).
 	defer pool.Close()
 
+	rdb, err := newRedis(cfg.Redis)
+	if err != nil {
+		return err
+	}
+	// Như pool: đóng cả khi run() trả lỗi giữa chừng. Close lần hai trả lỗi "client is
+	// closed", bỏ qua được.
+	defer rdb.Close()
+
 	// PostgresRepository cài cả OrderRepository lẫn UserRepository nên truyền cho cả hai.
 	repo := repository.NewPostgresRepository(pool)
+	// Đơn hàng đi qua lớp cache (cache-aside cho GET /orders/{id}); user thì không cache.
+	orders := cache.NewCachedOrderRepository(repo, rdb, redisKeyPrefix)
+	limiter := ratelimit.New(rdb, redisKeyPrefix, loginLimitPerMinute)
 	tokens := auth.NewTokenManager(cfg.JWTSecret)
 
 	r := chi.NewRouter()
@@ -91,7 +120,9 @@ func run() error {
 	r.Use(middleware.RequestID, middleware.Logger, middleware.Recoverer)
 	// NewRouter đã ghi đường dẫn đầy đủ ("/auth/...", "/orders..."), nên mount ở "/". Mount ở
 	// "/" còn giúp route lạ (vd /abc) đi vào NotFound JSON của handler thay vì 404 dạng text.
-	r.Mount("/", handler.NewRouter(repo, repo, tokens))
+	// KHÔNG thêm middleware.RealIP: nó ghi đè RemoteAddr bằng X-Forwarded-For do client tự
+	// đặt được, rate limit login theo IP sẽ bị qua mặt (xem handler/ratelimit.go).
+	r.Mount("/", handler.NewRouter(orders, repo, tokens, limiter))
 
 	srv := &http.Server{
 		Addr:    ":" + cfg.Port,
@@ -139,7 +170,11 @@ func run() error {
 		return fmt.Errorf("http server: %w", err)
 	}
 
-	pool.Close() // server đã xong hết request, giờ mới đóng DB
+	// Server đã xong hết request, giờ mới đóng Redis rồi DB.
+	if err := rdb.Close(); err != nil {
+		slog.Warn("đóng Redis lỗi", "err", err)
+	}
+	pool.Close()
 	slog.Info("shutdown complete")
 	return nil
 }
@@ -177,4 +212,29 @@ func newPool(dbURL string) (*pgxpool.Pool, error) {
 		"statement_timeout_ms", statementTimeout.Milliseconds(),
 	)
 	return pool, nil
+}
+
+// newRedis tạo client Redis và Ping thử với timeout 5s (như Postgres: biết ngay lúc khởi động
+// Redis sai/tắt, thay vì đợi request đầu tiên). Redis không trả lời → lỗi → exit 1.
+//
+// Redis là bắt buộc lúc KHỞI ĐỘNG (cấu hình sai thì báo sớm), nhưng khi đang chạy mà Redis
+// sập thì cache và rate limit đều fail-open, API vẫn phục vụ được.
+// KHÔNG log REDIS_URL hay opt.Password; chỉ log địa chỉ và số DB.
+func newRedis(opt *redis.Options) (*redis.Client, error) {
+	opt.DialTimeout = redisDialTimeout
+	opt.DialerRetries = 1 // thử kết nối 1 lần mỗi lệnh (mặc định 5)
+	opt.ReadTimeout = redisIOTimeout
+	opt.WriteTimeout = redisIOTimeout
+	opt.MaxRetries = -1 // -1 (không phải 0) = không thử lại lệnh; 0 nghĩa là "mặc định 3"
+	rdb := redis.NewClient(opt)
+
+	ctx, cancel := context.WithTimeout(context.Background(), pingTimeout)
+	defer cancel()
+	if err := rdb.Ping(ctx).Err(); err != nil {
+		rdb.Close()
+		// Lỗi của go-redis chỉ ghi địa chỉ (host:port), không ghi mật khẩu.
+		return nil, fmt.Errorf("không kết nối được Redis (đã chạy chưa?): %w", err)
+	}
+	slog.Info("connected to redis", "addr", opt.Addr, "db", opt.DB)
+	return rdb, nil
 }

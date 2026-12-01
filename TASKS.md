@@ -886,7 +886,7 @@ Thiết kế chung cho Stage 4 (lead quyết, worker làm theo):
 - worker-backend: `internal/`, `cmd/`, `go.mod`, `go.sum`
 - worker-devops: `docker-compose.yml`, `.env.example`, `Makefile`, `scripts/`, `README.md`
 
-## T-401 | Stage 4 | assignee: worker-backend | status: todo
+## T-401 | Stage 4 | assignee: worker-backend | status: review
 **Goal**
 `internal/cache`: `CachedOrderRepository` theo mục "Cache-aside".
 Test với Redis thật (`TEST_REDIS_URL`, không có thì Skip), repo bên trong là `MemoryRepository`. Các case:
@@ -899,9 +899,13 @@ Test với Redis thật (`TEST_REDIS_URL`, không có thì Skip), repo bên tron
 **File được sửa**: `internal/cache/**`, `go.mod`, `go.sum`
 **File KHÔNG được sửa**: `internal/repository/**`, `internal/handler/**`, `cmd/**`
 **Done khi**: `go test -race ./...` xanh (không có Redis thì Skip); `make test-integration` xanh và test cache không SKIP.
-**Review note**: (worker ghi)
+**Review note**:
+- Thư viện: `github.com/redis/go-redis/v9 v9.22.0` = bản mới nhất có `go 1.24` trong go.mod (v9.23+ đòi Go 1.26). pgx, x/crypto giữ nguyên.
+- Luồng: `GetByID` → `GET <prefix>order:<id>` → hit: so `UserID` (khác → ErrNotFound) → trả; miss (`redis.Nil`) hoặc Redis lỗi → repo bên trong → OK thì `SET ... EX 60`. `UpdateStatus` → repo bên trong → OK thì `DEL`. `Create`/`List` đi thẳng. Giá trị JSON hỏng → coi như miss, log warn.
+- Đã kiểm tra: 6 test trong `internal/cache/order_test.go` với Redis thật (container tạm cổng 56379, DB 1, prefix ngẫu nhiên, không FLUSHDB) đều PASS: hit lần 2 (repo đếm 1 lần), user khác → ErrNotFound qua cache, DEL sau UpdateStatus + GET ra `paid`, ErrNotFound không cache (cả id không có và đơn của user khác), TTL trong (0, 60s]. `TestRedisDown` (127.0.0.1:1) không cần biến môi trường nên luôn chạy: GET/PATCH/List vẫn đúng. gofmt, go vet sạch.
+- 3 chỗ dễ sai nhất: (1) quên so `UserID` khi hit → user B đọc được đơn của A đang nằm trong cache (test không có cache vẫn xanh nên rất dễ lọt); (2) cache `ErrNotFound` hoặc xóa key TRƯỚC khi ghi DB; (3) coi `redis.Nil` là lỗi → log rác mỗi lần miss.
 
-## T-402 | Stage 4 | assignee: worker-backend | status: todo
+## T-402 | Stage 4 | assignee: worker-backend | status: review
 **Goal**
 Rate limit + nối Redis vào api. Gộp làm MỘT task để commit nào cũng build được (bài học Stage 3: đổi chữ ký `NewRouter` thì `main.go` phải đổi cùng commit).
 - `internal/ratelimit` theo mục "Rate limit", có test với Redis thật:
@@ -921,7 +925,11 @@ Rate limit + nối Redis vào api. Gộp làm MỘT task để commit nào cũng
 - Thiếu `REDIS_URL` → exit 1; Redis không trả lời → exit 1 sau ≤ 5s.
 - Login sai 11 lần liên tiếp → lần thứ 11 trả 429 kèm `Retry-After`.
 - `redis-cli` thấy key `order-service:order:<id>` sau khi GET, mất sau khi PATCH.
-**Review note**: (worker ghi)
+**Review note**:
+- Luồng login: `POST /auth/login` → `rateLimitLogin` lấy IP từ `RemoteAddr` (`SplitHostPort`) → `Limiter.Allow("login:<ip>")` = `MULTI INCR + EXPIRE 60 EXEC` trên key `order-service:ratelimit:login:<ip>:<unix/60>` → count > 10 → 429 `RATE_LIMITED` + `Retry-After` (làm tròn lên, ≥ 1); Redis lỗi → log error, cho qua. main: config (REDIS_URL bắt buộc) → Postgres → Redis Ping 5s → `CachedOrderRepository(repo)` + limiter → `NewRouter(orders, users, tokens, limiter)`; tắt: HTTP → Redis → Postgres.
+- Đã kiểm tra (Redis container tạm cổng 56379, api PORT=8083): gofmt, go vet sạch; `go test -race -count=1 ./...` xanh (không biến môi trường thì Skip); test tích hợp (TEST_DATABASE_URL + TEST_REDIS_URL, `-v`) xanh, cache/ratelimit/Postgres không SKIP. `BASE_URL=http://localhost:8083 make smoke` PASS (smoke bản Stage 3). Sau GET thấy `order-service:order:12` (TTL 60), sau PATCH key mất, GET lại ra `paid`. Login sai 11 lần đầu phút mới: 10 lần 401, lần 11 → 429 `Retry-After: 56`; thêm `X-Forwarded-For` giả vẫn 429. `docker pause` Redis → login vẫn chạy (401, 0,55s, log `fail-open`). SIGTERM → `shutdown complete`. Thiếu REDIS_URL → exit 1. REDIS_URL=10.255.255.1 → exit 1 sau ~1s; mật khẩu trong URL không xuất hiện trong log.
+- Làm thêm ngoài spec: (1) main đặt timeout Redis ngắn (dial 1s, dial 1 lần, đọc/ghi 500ms, không retry lệnh): mặc định go-redis (dial 5s × 5 lần × 4 lượt retry) khi Redis treo làm request chờ quá `writeTimeout` → fail-open vô nghĩa. (2) `config` KHÔNG bọc lỗi `redis.ParseURL`: lỗi của net/url in nguyên URL kèm mật khẩu (đã thử), nên chỉ báo câu chung + dạng đúng; có test kiểm mật khẩu không lộ. (3) `NewRouter` thêm tham số `limiter` (test truyền `allowAll`).
+- 3 chỗ dễ sai nhất: (1) INCR và EXPIRE không cùng transaction → key mất TTL, IP bị chặn vĩnh viễn; (2) lấy IP từ `X-Forwarded-For` hoặc dùng `middleware.RealIP` / để nguyên port trong key → giới hạn bị qua mặt; (3) đặt `Retry-After` SAU `writeError` (header đã gửi, mất header).
 
 ## T-403 | Stage 4 | assignee: worker-devops | status: todo
 **Goal**
