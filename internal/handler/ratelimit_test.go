@@ -36,7 +36,7 @@ func postLogin(limiter loginLimiter, xff string) *httptest.ResponseRecorder {
 	}
 	rec := httptest.NewRecorder()
 	repo := repository.NewMemoryRepository()
-	NewRouter(repo, repo, testTokens, limiter).ServeHTTP(rec, req)
+	NewRouter(repo, repo, testTokens, limiter, okDB).ServeHTTP(rec, req)
 	return rec
 }
 

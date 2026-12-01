@@ -43,7 +43,10 @@ type OrderHandler struct {
 //
 // limiter giới hạn số lần gọi /auth/login theo IP (r.With chỉ gắn middleware cho đúng route đó).
 // main.go truyền *ratelimit.Limiter; test truyền bản giả. Không được truyền nil (panic khi login).
-func NewRouter(orders repository.OrderRepository, users repository.UserRepository, tokens *auth.TokenManager, limiter loginLimiter) chi.Router {
+//
+// db dùng cho GET /healthz (main.go truyền *pgxpool.Pool). /healthz đăng ký NGOÀI nhóm
+// requireAuth và KHÔNG gắn rateLimitLogin: Docker healthcheck không có token, và gọi mỗi 5s.
+func NewRouter(orders repository.OrderRepository, users repository.UserRepository, tokens *auth.TokenManager, limiter loginLimiter, db pinger) chi.Router {
 	oh := &OrderHandler{repo: orders}
 	ah := &AuthHandler{users: users, tokens: tokens}
 	r := chi.NewRouter()
@@ -55,6 +58,7 @@ func NewRouter(orders repository.OrderRepository, users repository.UserRepositor
 		writeError(w, http.StatusMethodNotAllowed, codeMethodNotAllowed, "method not allowed")
 	})
 
+	r.Get("/healthz", healthz(db))
 	r.Post("/auth/register", ah.register)
 	r.With(rateLimitLogin(limiter)).Post("/auth/login", ah.login)
 

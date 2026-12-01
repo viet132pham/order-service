@@ -22,6 +22,7 @@ const (
 	codeInvalidCredentials = "INVALID_CREDENTIALS" // login sai email HOẶC mật khẩu (cùng mã) → 401
 	codeEmailTaken         = "EMAIL_TAKEN"         // đăng ký email đã có → 409
 	codeRateLimited        = "RATE_LIMITED"        // gọi quá nhiều lần (login) → 429, kèm Retry-After
+	codeUnavailable        = "UNAVAILABLE"         // phụ thuộc bắt buộc (Postgres) không trả lời → 503 (/healthz)
 )
 
 // internalErrorMsg là câu DUY NHẤT trả cho client khi lỗi 500 (theo bảng CHỐT).

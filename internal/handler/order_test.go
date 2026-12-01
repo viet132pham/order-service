@@ -51,7 +51,7 @@ func signedBearer(t *testing.T, secret []byte, claims jwt.RegisteredClaims) stri
 
 // newTestRouter dựng router thật (NewRouter) với repo đơn cho trước; users là repo rỗng.
 func newTestRouter(orders repository.OrderRepository) http.Handler {
-	return NewRouter(orders, repository.NewMemoryRepository(), testTokens, allowAll)
+	return NewRouter(orders, repository.NewMemoryRepository(), testTokens, allowAll, okDB)
 }
 
 // seededRepo tạo repo in-memory có sẵn 2 đơn của userA:
