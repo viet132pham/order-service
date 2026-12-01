@@ -1,0 +1,45 @@
+# docker-compose.yml — hạ tầng chạy local cho order-service.
+# Stage 2 chỉ có Postgres; Redis, RabbitMQ... thêm ở các stage sau.
+#
+# Lệnh hay dùng (Makefile bọc sẵn: make db-up / db-down / db-reset):
+#   docker compose up -d --wait   chạy nền, đợi tới khi healthcheck báo healthy
+#   docker compose down           dừng và xoá container, GIỮ volume → dữ liệu còn
+#   docker compose down -v        LỆNH PHÁ HUỶ: xoá cả volume pgdata → MẤT HẾT dữ liệu
+
+# Đặt tên project cố định. Mặc định compose lấy tên thư mục, mà mỗi worktree
+# (order-service, os-backend, os-devops) có tên khác → mỗi nơi tạo một container + volume riêng
+# và tranh nhau cổng 5432. Tên cố định → mọi worktree dùng chung một DB.
+name: order-service
+
+services:
+  postgres:
+    image: postgres:17-alpine
+    # Biến lấy từ môi trường hoặc file .env cạnh file này; ":-" là giá trị mặc định
+    # (khớp .env.example) để chưa có .env vẫn chạy được.
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:-order}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-order}
+      POSTGRES_DB: ${POSTGRES_DB:-orders}
+    ports:
+      # Chỉ bind vào 127.0.0.1: chỉ máy này kết nối được. Viết "5432:5432" sẽ mở 0.0.0.0,
+      # máy khác trong mạng (và Internet nếu có IP public) cũng chọc vào được database.
+      - "127.0.0.1:${POSTGRES_PORT:-5432}:5432"
+    volumes:
+      # Named volume: dữ liệu nằm ngoài container, còn lại sau "down".
+      - pgdata:/var/lib/postgresql/data
+      # Script trong /docker-entrypoint-initdb.d/ CHỈ chạy lần đầu, khi volume pgdata còn trống.
+      # Sửa script rồi "up" lại sẽ KHÔNG chạy lại; muốn chạy lại phải "make db-reset" (mất dữ liệu).
+      # :ro = chỉ đọc, container không sửa được file trên máy.
+      - ./scripts/db-init:/docker-entrypoint-initdb.d:ro
+    healthcheck:
+      # pg_isready: kiểm tra Postgres đã nhận kết nối chưa. "up --wait" đợi tới khi healthy,
+      # nên lệnh migrate chạy ngay sau đó không bị lỗi "connection refused".
+      # $$ = ký tự $ thật: compose tự thay ${...}, còn $$ để shell trong container tự đọc biến.
+      test: ["CMD-SHELL", "pg_isready -U $${POSTGRES_USER} -d $${POSTGRES_DB}"]
+      interval: 2s
+      timeout: 3s
+      retries: 15
+    restart: unless-stopped
+
+volumes:
+  pgdata:

@@ -357,7 +357,7 @@ Thiết kế chung cho Stage 2 (lead quyết, worker làm theo):
 
 Thứ tự phụ thuộc: T-201 (DB chạy) → T-202 (lệnh make). Song song: T-203 → T-204 → T-205 → T-206 (backend). Cuối cùng T-207 (devops chạy thử toàn bộ).
 
-## T-201 | Stage 2 | assignee: worker-devops | status: todo
+## T-201 | Stage 2 | assignee: worker-devops | status: review
 **Goal**
 `docker-compose.yml` chỉ có service `postgres`:
 - Image `postgres:17-alpine`. User/password/db lấy từ biến môi trường, có giá trị mặc định khớp `.env.example`.
@@ -374,9 +374,25 @@ Thứ tự phụ thuộc: T-201 (DB chạy) → T-202 (lệnh make). Song song: 
 - `docker compose up -d --wait` → service `healthy`.
 - `docker compose exec postgres psql -U order -l` thấy cả `orders` và `orders_test`.
 - `docker compose down` rồi `up` lại: dữ liệu còn. `docker compose down -v` thì mất (ghi rõ trong chú thích là lệnh phá hủy).
-**Review note**: (worker ghi)
+**Review note** (worker-devops):
+Đã kiểm tra (Docker 29.10, Compose v2.29):
+- `docker compose config -q` OK; `docker compose up -d --wait` → `order-service-postgres-1 (healthy)`, cổng `127.0.0.1:5432->5432`.
+- `docker compose exec postgres psql -U order -l` thấy `orders` và `orders_test`.
+- Tạo bảng có 1 dòng → `docker compose down` → `up -d --wait` → dòng vẫn còn (đã xoá bảng thử sau đó).
+- CHƯA chạy lệnh xoá volume (`down -v`) vì CLAUDE.md yêu cầu hỏi Việt trước khi chạy lệnh phá huỷ. Sẽ chạy cùng `make db-reset` ở T-207 khi Việt đồng ý.
+Luồng chạy:
+1. `docker compose up -d --wait` đọc `docker-compose.yml`, thay `${POSTGRES_USER:-order}`... bằng biến môi trường hoặc `.env`; không có thì dùng mặc định.
+2. Lần đầu: volume `pgdata` trống → image postgres tạo user `order`, DB `orders`, rồi chạy mọi file trong `/docker-entrypoint-initdb.d/` → tạo `orders_test`.
+3. Healthcheck chạy `pg_isready` mỗi 2s; `--wait` chỉ trả về khi container `healthy`.
+4. Cổng chỉ mở trên `127.0.0.1`, nên chỉ máy dev kết nối được.
+5. `down` xoá container, giữ volume; lần `up` sau thấy volume có dữ liệu → bỏ qua bước khởi tạo và script init.
+6. `name: order-service` cố định tên project, nên 3 worktree (thư mục khác tên) dùng chung một container và volume, không tranh cổng 5432.
+3 chỗ dễ sai nhất:
+- Script init và `POSTGRES_USER/PASSWORD/DB` CHỈ có tác dụng lần đầu (volume trống). Sửa `.env` hay thêm file init rồi `up` lại sẽ không có tác dụng gì; phải `make db-reset` (mất dữ liệu).
+- Viết cổng `"5432:5432"` sẽ mở ra `0.0.0.0`, và Docker tự thêm luật iptables nên firewall của host (ufw) KHÔNG chặn được.
+- Trong `healthcheck` phải viết `$${POSTGRES_USER}`. Viết `${...}` thì compose thay biến lúc đọc file, bằng giá trị trên máy host chứ không phải giá trị trong container.
 
-## T-202 | Stage 2 | assignee: worker-devops | status: todo
+## T-202 | Stage 2 | assignee: worker-devops | status: review
 **Goal**
 Thêm target Makefile (mỗi target một dòng chú thích tiếng Việt, khai báo `.PHONY`):
 - Đọc `.env` nếu có: `-include .env` + `export`. Chưa có `.env` thì dùng giá trị mặc định giống `.env.example`.
@@ -392,7 +408,25 @@ Thêm target Makefile (mỗi target một dòng chú thích tiếng Việt, khai
 **File KHÔNG được sửa**: `docker-compose.yml` (của T-201, đã xong thì sửa qua task mới), `migrations/**`, `internal/**`, `cmd/**`, `go.mod`
 **Phụ thuộc**: T-201. Chạy thật `migrate-*` cần T-203 đã merge; viết trước được.
 **Done khi**: `make db-up`, `make db-psql`, `make db-down` chạy được; `make -n migrate-up migrate-test test-integration sqlc` in đúng lệnh; sau khi T-203 merge thì `make migrate-up && make migrate-down && make migrate-up` chạy không lỗi.
-**Review note**: (worker ghi)
+**Review note** (worker-devops):
+Đã kiểm tra:
+- `make db-up` → healthy; `make db-psql` (gửi câu lệnh qua stdin) → `current_database = orders`, `current_user = order`; `make db-down` đã chạy ở T-201.
+- `make -n migrate-up migrate-down migrate-test test-integration sqlc` in đúng lệnh với URL mặc định.
+- Có `.env` thử (`POSTGRES_DB=foo`, `DATABASE_URL=...`) → `make -n` dùng giá trị trong `.env` (đã xoá file thử).
+- `make migrate-create` thiếu `name` → dừng với thông báo `Thiếu tên: ...`.
+- `TEST_DATABASE_URL` không xuất hiện trong môi trường của lệnh con khi chạy `make test`.
+- `gofmt -l .` sạch, `go vet ./...` sạch, `go test -race -count=1 ./...` xanh.
+- CHƯA chạy được: `make migrate-up && make migrate-down && make migrate-up` (chưa có `migrations/`, chờ T-203 merge), `make test-integration`, `make sqlc` (chờ `sqlc.yaml`), `make db-reset` (lệnh phá huỷ, chờ Việt đồng ý).
+Luồng chạy:
+1. `-include .env`: có file thì mỗi dòng `KEY=VALUE` thành biến make; không có thì bỏ qua.
+2. `?=` gán giá trị mặc định (giống `.env.example`) cho biến chưa được đặt.
+3. `export ...` đưa biến thành biến môi trường cho lệnh con: `go run` đọc được `DATABASE_URL`, `PORT`; `docker compose` đọc được `POSTGRES_*`.
+4. `db-*` bọc `docker compose`; `migrate-*` gọi CLI `migrate -path migrations -database <URL>`.
+5. `test-integration` chạy `migrate-test` trước (target phụ thuộc), rồi `go test -race -count=1` với `TEST_DATABASE_URL`.
+3 chỗ dễ sai nhất:
+- Make đọc `.env` như makefile, không phải shell: `KEY="abc"` thì giá trị có cả dấu nháy, `KEY=abc # note` thì có cả chú thích → URL hỏng. `.env.example` đã ghi chú điều này.
+- CỐ Ý không export `TEST_DATABASE_URL`: nếu export thì `make test` cũng chạy test tích hợp và fail khi DB chưa bật. Đừng gộp vào dòng `export`.
+- `migrate down` thiếu số `1` sẽ hỏi để lùi TẤT CẢ migration (mất bảng). Thiếu `-count=1` thì Go dùng kết quả test cache, DB đổi mà test không chạy lại.
 
 ## T-203 | Stage 2 | assignee: worker-backend | status: todo
 **Goal**
