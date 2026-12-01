@@ -104,8 +104,47 @@ Thiết kế chung cho Stage 1 (lead quyết, worker làm theo):
 - Order: `id` (int64, tự tăng), `user_id` (int64, tạm lấy từ body; Stage 3 lấy từ JWT), `status`, `items` [{`product_id`, `quantity`, `price`}], `total`, `created_at`, `updated_at`.
 - Tiền lưu bằng **int64 đơn vị nhỏ nhất (VND)**, không dùng float (float sai số khi cộng tiền).
 - Status: `pending`, `paid`, `shipped`, `cancelled`. Chuyển hợp lệ: pending→paid, pending→cancelled, paid→shipped, paid→cancelled. Còn lại trả 409.
-- Lỗi JSON thống nhất: `{"error": "mô tả", "code": "VALIDATION_ERROR" | "NOT_FOUND" | "INVALID_TRANSITION" | "INTERNAL"}`.
-- Phân trang: `?limit=&offset=`, limit mặc định 20, tối đa 100.
+- Phân trang: `?limit=&offset=`, limit mặc định 20, offset mặc định 0.
+
+### Định dạng response (CHỐT, T-102/T-103/T-105 làm theo đúng mục này)
+
+Quy tắc chung:
+- Mọi response (kể cả lỗi) có header `Content-Type: application/json`.
+- Tên field dạng `snake_case`. Thời gian theo RFC 3339, UTC (`2026-12-01T09:00:00Z`), là mặc định khi Go encode `time.Time`.
+- Một đơn (POST, GET theo id, PATCH) → trả **thẳng object order**, không bọc.
+- Danh sách → bọc trong `{"data": [...], "limit": n, "offset": n}`, để sau này thêm field phân trang mà không phá client.
+- Mảng rỗng phải là `[]`, KHÔNG được là `null`. Lỗi hay gặp: slice nil trong Go encode thành `null`, nên phải khởi tạo `make([]T, 0)`.
+- Chưa trả `total_count` cho list (Postgres phải chạy thêm `COUNT(*)`). Thêm khi có client cần.
+
+Object order:
+```json
+{
+  "id": 1,
+  "user_id": 1,
+  "status": "pending",
+  "items": [{"product_id": 10, "quantity": 2, "price": 50000}],
+  "total": 100000,
+  "created_at": "2026-12-01T09:00:00Z",
+  "updated_at": "2026-12-01T09:00:00Z"
+}
+```
+
+Object lỗi (mọi lỗi đều dùng format này, không có field khác):
+```json
+{"error": "mô tả cho người đọc", "code": "VALIDATION_ERROR"}
+```
+`code` dành cho máy đọc (client dùng để `if`), `error` dành cho người đọc và có thể đổi câu chữ.
+
+| Endpoint | Thành công | Lỗi |
+|---|---|---|
+| `POST /orders` | 201 + object order (`status` = `pending`, `total` do server tính) | 400 `VALIDATION_ERROR` (JSON sai cú pháp, field lạ, body > 1MB, `user_id <= 0`, không có item, `quantity <= 0`, `price < 0`) |
+| `GET /orders/{id}` | 200 + object order | 400 `VALIDATION_ERROR` (id không phải số nguyên dương); 404 `NOT_FOUND` |
+| `GET /orders?limit=&offset=` | 200 + `{"data":[order...],"limit":n,"offset":n}`, sắp theo `id` tăng dần | 400 `VALIDATION_ERROR` (limit không phải số, `< 1` hoặc `> 100`; offset không phải số hoặc `< 0`) |
+| `PATCH /orders/{id}/status` body `{"status":"paid"}` | 200 + object order đã cập nhật | 400 `VALIDATION_ERROR` (id sai, JSON sai, status không thuộc 4 giá trị); 404 `NOT_FOUND`; 409 `INVALID_TRANSITION` (status hợp lệ nhưng không được chuyển, kể cả chuyển sang chính nó) |
+| Route không tồn tại / sai method | — | 404 `NOT_FOUND` / 405 `METHOD_NOT_ALLOWED` (gán `r.NotFound`, `r.MethodNotAllowed` của chi trong `Routes()`, T-103) |
+| Lỗi không lường trước | — | 500 `INTERNAL`, `error` chỉ ghi "internal error", KHÔNG lộ chi tiết lỗi; chi tiết ghi vào log |
+
+Ngoại lệ đã biết: panic bị `middleware.Recoverer` của chi bắt và trả 500 dạng text, không phải JSON. Chấp nhận ở Stage 1, xem lại ở Stage 7b.
 - Chưa có tầng `service`: logic còn ít, thêm ở Stage 2 khi có transaction. Validate viết tay, không dùng thư viện validator.
 
 ## T-101 | Stage 1 | assignee: worker-backend | status: todo
