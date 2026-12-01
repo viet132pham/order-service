@@ -4,6 +4,7 @@ Quy ước chung cho mọi task:
 - Trước khi làm: `git merge main` trong worktree của mình.
 - Chỉ sửa file trong mục "File được sửa". Cần sửa file khác → ghi vào BLOCKED, không tự sửa.
 - Xong: chạy `go vet ./...` và `go test ./...`, commit trên nhánh của mình, đổi status thành `review`.
+- Với `TASKS.md`, worker CHỈ được sửa dòng tiêu đề (status) và mục **Review note** của task mình. Lead KHÔNG sửa trong khối task; lead ghi nhận xét ở mục "Lead review" cuối file. Vì vậy các bên không sửa cùng dòng, merge không xung đột.
 - Chú thích tiếng Việt cho mọi hàm, struct, logic quan trọng (theo CLAUDE.md).
 - Không thêm thư viện ngoài danh sách trong CLAUDE.md. Stage 0–1 chỉ cần `github.com/go-chi/chi/v5`.
 
@@ -127,3 +128,25 @@ Thêm target `smoke` vào Makefile. Cập nhật README: mục "Cách chạy" c�
 **Phụ thuộc**: viết theo spec API ở trên được ngay; chạy thật cần T-104 đã merge.
 **Done khi**: `make run` (terminal 1) + `make smoke` (terminal 2) in OK cho mọi bước.
 **Review note**: (lead ghi)
+
+---
+
+# Lead review
+
+## Review T-001 (worker-backend, commit 9c498b6) — APPROVE
+- Done khi: `go run ./cmd/api` → `INFO api starting`, `go run ./cmd/worker` → `INFO worker starting`; `go vet ./...` sạch; `gofmt -l .` sạch. ĐẠT.
+- Đúng phạm vi file (go.mod, cmd/api, cmd/worker) + Review note trong TASKS.md.
+- Module path `github.com/viet132pham/order-service`: Việt xác nhận đúng tên tài khoản GitHub trước khi tạo repo; sai thì sửa ngay bây giờ (sau này phải sửa mọi import).
+- Dùng `slog` thay `fmt.Println`: tốt, Stage 7b chỉ cần đổi handler sang JSON.
+
+## Review T-002 (worker-devops, commit 1641d45) — APPROVE
+- Done khi: chạy thử trên bản gộp hai nhánh: `make run|worker|test|vet|lint` đều OK; lệnh thụt bằng TAB. ĐẠT.
+- `.PHONY` đủ 5 target, mỗi target có chú thích tiếng Việt; `lint` ghi rõ là tạm thời.
+- `.gitignore` có `.env` (không commit secret).
+
+## Review T-003 (worker-devops, commit 1641d45) — APPROVE
+- Done khi: Markdown hợp lệ, các lệnh trong README khớp target Makefile, chạy được trên bản gộp. ĐẠT.
+- Lưu ý stage sau: bảng stack ghi "dự kiến"; khi phỏng vấn chỉ nhận những gì đã làm xong.
+
+## Ghi chú quy trình
+- Mâu thuẫn trong TASKS.md cũ: "đổi status thành review" nhưng TASKS.md lại nằm trong "File KHÔNG được sửa". Lỗi của lead, đã sửa bằng quy ước ở đầu file.
