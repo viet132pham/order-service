@@ -734,3 +734,10 @@ Kiểm tra trên bản gộp `main` + `worker-devops` + `worker-backend`, compos
 **Ghi chú nhỏ, không chặn**
 - `CreateOrderItem` INSERT từng item một (đã đánh dấu `ponytail:`, nói rõ khi nào đổi sang `:copyfrom`). Đủ dùng.
 - `created_at` = `now()` = thời điểm BẮT ĐẦU transaction. Hai đơn tạo trong cùng một transaction sẽ trùng `created_at`; `id DESC` lo phần thứ tự. Câu hỏi phỏng vấn hay.
+
+## Review T-207 (worker-devops, commit e86c4dd) — APPROVE, ĐÃ MERGE
+- Chỉ sửa `README.md` + TASKS.md (status, Review note): đúng phạm vi. `scripts/smoke.sh` không cần sửa (lý do worker nêu đúng).
+- Kiểm tra trên bản gộp main + worker-devops: gofmt, go vet sạch; `go test -race` xanh; `make migrate-up` (no change); `make test-integration` xanh; api ở PORT=8082 + `BASE_URL=http://localhost:8082 make smoke` PASS.
+- README: thứ tự lệnh chạy lần đầu đúng; mục "Quyết định thiết kế" có 3 ý đúng spec; có cảnh báo `db-reset` xóa dữ liệu.
+- Điểm worker nêu rất đáng giữ: cổng 8080 bị chiếm thì `make smoke` mặc định có thể PASS nhầm vào server khác. Luôn đặt `BASE_URL` khớp `PORT`.
+- Stage 2 hoàn tất.
