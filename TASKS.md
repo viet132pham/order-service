@@ -461,7 +461,7 @@ Quyết định cần lead biết:
 3. `GetOrderStatusForUpdate` gọi ngoài transaction (qua pool) → khóa `FOR UPDATE` nhả ngay khi câu lệnh xong, không bảo vệ gì. Phải gọi qua `q.WithTx(tx)`.
 
 
-## T-205 | Stage 2 | assignee: worker-backend | status: todo
+## T-205 | Stage 2 | assignee: worker-backend | status: review
 **Goal**
 `PostgresRepository` cài `OrderRepository` bằng `pgxpool.Pool` + code sqlc. Làm đúng các mục "Transaction", "Truy vấn", "Thời gian" ở trên:
 - `NewPostgresRepository(pool *pgxpool.Pool)`; có dòng `var _ OrderRepository = (*PostgresRepository)(nil)`.
@@ -480,7 +480,29 @@ Quyết định cần lead biết:
 - `go test -race ./...` KHÔNG có `TEST_DATABASE_URL`: xanh, test Postgres hiện SKIP.
 - `make test-integration`: xanh, test Postgres chạy thật (không SKIP; kiểm tra bằng `-v`).
 - `gofmt`, `go vet` sạch.
-**Review note**: (worker ghi)
+**Review note** (worker-backend):
+Luồng chạy:
+1. `NewPostgresRepository(pool)` giữ `pool` (để mở transaction) và `db.New(pool)` (hàm sqlc chạy ngoài transaction).
+2. `Create`: `Begin` → `defer tx.Rollback` → `CreateOrder` (DB tự sinh id, created_at) → `CreateOrderItem` từng item → `Commit`. Item nào lỗi (CHECK) thì return, defer rollback luôn cả dòng `orders`.
+3. `GetByID`: `GetOrder` (`pgx.ErrNoRows` → `ErrNotFound`) → `ListItemsByOrderIDs([id])`.
+4. `List`: offset âm → 0, limit ≤ 0 → `[]` (giống bản in-memory) → `ListOrders` (mới nhất trước) → MỘT câu `ListItemsByOrderIDs(ids)` → gom theo `order_id` → luôn trả `[]`, mỗi đơn đủ items. Tổng 2 câu SQL/trang (không N+1).
+5. `UpdateStatus`: `Begin` → `GetOrderStatusForUpdate` (khóa dòng; không có → `ErrNotFound`) → `CanTransition` sai → `ErrInvalidTransition` bọc `%w`, format `paid to paid` giống in-memory → `UpdateOrderStatus` → lấy items trong cùng tx → `Commit`.
+6. `toOrder` gọi `.UTC()` cho `CreatedAt/UpdatedAt` và đổi items nil → `[]`.
+7. Test: `repotest_test.go` chứa bộ test chung `runRepositoryTests(t, newRepo)` (9 nhóm: tạo/lấy, not found, sao chép items, thứ tự items + items đúng đơn, phân trang, UTC, 16 cặp trạng thái, not found khi đổi, 50 goroutine). `memory_test.go` và `postgres_test.go` cùng gọi bộ này. Bản Postgres `TRUNCATE ... RESTART IDENTITY CASCADE` trước mỗi lần tạo repo.
+Đã kiểm tra:
+- Không có `TEST_DATABASE_URL`: `go test -race ./...` xanh, 3 test Postgres SKIP.
+- Có `TEST_DATABASE_URL` (Postgres 17 tạm bằng `docker run`, đã `migrate up` orders_test): `go test -race -count=1 -v ./internal/repository/` → mọi test Postgres PASS, không SKIP; chạy thêm với `TZ=Asia/Ho_Chi_Minh` vẫn PASS. CHƯA chạy được `make test-integration` vì T-202 chưa merge; lệnh tương đương đã chạy là `migrate up` trên orders_test + `TEST_DATABASE_URL=... go test -race -count=1 ./...`.
+- Thử phá code để chắc test có tác dụng: bỏ `FOR UPDATE` → test đồng thời FAIL ("2 thành công, 0 xung đột"); bỏ `.UTC()` + TZ +07 → `TimesAreUTC` FAIL; `CreateOrder` chạy ngoài tx → test rollback FAIL ("còn 1 đơn"). Đã khôi phục.
+- `gofmt -l .`, `go vet ./...` sạch.
+Lệch so với mô tả task (cần lead xem):
+- **Test `FOR UPDATE` dùng 2 goroutine cùng sang `paid`, không phải `paid` + `cancelled`.** Với cặp paid/cancelled: nếu `paid` chạy trước thì `paid → cancelled` là chuyển HỢP LỆ → cả hai thành công dù có khóa → test fail ngẫu nhiên, và không chứng minh được gì. Cùng sang `paid`: có khóa → đúng 1 thành công + 1 `ErrInvalidTransition`; không khóa → 2 thành công (đã thử, xem trên). Lặp 20 lượt cho chắc.
+- Thêm vào bộ test chung: `ItemsKeepOrder`, `TimesAreUTC`, case `offset vượt int32`.
+
+3 chỗ dễ sai nhất:
+1. Gọi `GetOrderStatusForUpdate` qua `r.q` (pool) thay vì `qtx` → khóa nhả ngay sau câu SELECT, hai request vẫn ghi đè nhau. Mọi câu trong transaction phải đi qua `r.q.WithTx(tx)`.
+2. Quên `defer tx.Rollback(ctx)` → return lỗi giữa chừng thì transaction treo, giữ kết nối và khóa dòng tới khi kết nối bị đóng; pool cạn dần.
+3. Quên `.UTC()` → máy WSL múi +07 trả `"+07:00"` thay vì `"Z"`. Test với máy UTC sẽ không thấy lỗi, nên test `TimesAreUTC` nên chạy kèm `TZ=Asia/Ho_Chi_Minh`.
+
 
 ## T-206 | Stage 2 | assignee: worker-backend | status: todo
 **Goal**
