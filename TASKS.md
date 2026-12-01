@@ -292,7 +292,7 @@ Thiết kế chung cho Stage 2 (lead quyết, worker làm theo):
 - Interface `repository.OrderRepository` giữ NGUYÊN chữ ký 4 hàm. Handler và bảng "Định dạng response (CHỐT)" không đổi. `make smoke` phải PASS y như cũ.
 - `MemoryRepository` vẫn giữ lại, dùng cho test handler (không cần DB).
 
-**Thư viện** (đều có trong CLAUDE.md): `github.com/jackc/pgx/v5` (gồm `pgxpool`), sqlc (sinh code, không phải thư viện runtime), golang-migrate (dùng bằng CLI, KHÔNG import vào code Go).
+**Thư viện** (đều có trong CLAUDE.md): `github.com/jackc/pgx/v5` (gồm `pgxpool`), GHIM ở **v5.8.0**: pgx v5.9 trở lên đòi Go 1.25, máy và dự án đang dùng Go 1.24. Chạy `go get`/`go mod tidy` với `GOTOOLCHAIN=local` để Go không tự tải bản toolchain mới. Muốn nâng pgx thì nâng Go cho cả máy dev, `go.mod` và CI (Stage 7) cùng lúc. sqlc (sinh code, không phải thư viện runtime), golang-migrate (dùng bằng CLI, KHÔNG import vào code Go).
 - Không dùng testcontainers (không có trong danh sách). Test tích hợp chạy với Postgres của docker-compose.
 
 **Schema**
@@ -315,11 +315,12 @@ Thiết kế chung cho Stage 2 (lead quyết, worker làm theo):
 
 **Index**
 - `CREATE INDEX orders_user_created_idx ON orders (user_id, created_at DESC, id DESC);` cho truy vấn "đơn của một user, mới nhất trước" (Stage 3 dùng khi mỗi user chỉ xem đơn của mình).
+- Kiểm tra index bằng EXPLAIN trên bảng ít dòng: phải `SET enable_seqscan = off; SET enable_bitmapscan = off;`. (ĐÍNH CHÍNH Done khi của T-203: bản cũ chỉ ghi tắt seqscan.) Lý do: bảng ít dòng thì Postgres chọn quét cả bảng vì rẻ hơn; tắt seqscan thì nó chuyển sang Bitmap Scan. Bitmap Scan đọc theo vị trí trên đĩa, không giữ thứ tự của index, nên vẫn phải Sort. Vì vậy phải tắt cả hai mới thấy `Index Scan` không có `Sort`.
 - `CREATE INDEX order_items_order_id_idx ON order_items (order_id);` Lý do: Postgres KHÔNG tự tạo index cho khóa ngoại, nên thiếu index này thì lấy items của một đơn phải quét cả bảng.
 - Ở Stage 2 list chưa lọc theo user, nên list toàn bộ sẽ quét bảng rồi sắp xếp. Chấp nhận, vì list toàn bộ chỉ tồn tại tới Stage 3. Chưa thêm index theo `status`: API chưa có lọc theo status.
 
 **Truy vấn**
-- List: `ORDER BY created_at DESC, id DESC LIMIT $1 OFFSET $2` (đúng như spec Stage 1).
+- List: `ORDER BY created_at DESC, id DESC LIMIT $1 OFFSET $2` (đúng như spec Stage 1). Tham số LIMIT/OFFSET phải ép `::bigint` (`sqlc.arg('offset')::bigint`). Không ép thì sqlc sinh kiểu `int32`; handler cho offset tới MaxInt, nên offset > ~2,1 tỷ bị tràn thành số âm, Postgres báo lỗi, API trả 500 thay vì `[]`.
 - Items của một trang đơn: lấy bằng MỘT câu `WHERE order_id = ANY($1) ORDER BY order_id, id`, không gọi một câu cho mỗi đơn (lỗi N+1 query: 20 đơn → 21 câu SQL).
 - Items trả theo đúng thứ tự client gửi lên (`ORDER BY id`).
 
@@ -431,7 +432,7 @@ Cấu hình sqlc và viết câu SQL:
 
 **Test chung cho cả hai bản cài đặt**: chuyển các test trong `memory_test.go` thành hàm dùng chung, ví dụ `runRepositoryTests(t, newRepo func(t *testing.T) OrderRepository)`. Chạy bộ test đó cho cả Memory và Postgres. Hai bản phải qua CÙNG một bộ test: đây là cách chứng minh "đổi bản cài đặt mà handler không cần biết".
 - Bản Postgres: đọc `TEST_DATABASE_URL`, không có thì `t.Skip`. Trước mỗi test chạy `TRUNCATE orders, order_items RESTART IDENTITY CASCADE` (id lại bắt đầu từ 1, để test kiểm tra ID dùng chung được).
-- Thêm test riêng cho Postgres: 2 goroutine cùng đổi một đơn `pending`, một sang `paid` và một sang `cancelled` → đúng MỘT thành công, cái còn lại nhận `ErrInvalidTransition`; trạng thái cuối khớp với cái thành công. Đây là test chứng minh `FOR UPDATE` có tác dụng.
+- Thêm test riêng cho Postgres: 2 goroutine cùng đổi một đơn `pending` sang `paid` (vd hai webhook thanh toán trùng nhau) → đúng MỘT thành công, cái còn lại nhận `ErrInvalidTransition` (paid→paid sai luật); trạng thái cuối là `paid`. Lặp nhiều lượt. (Đính chính: bản cũ ghi một sang `paid`, một sang `cancelled` là SAI. paid→cancelled là chuyển hợp lệ, nên nếu `paid` chạy trước thì cả hai đều thành công dù đã có khóa.) Đây là test chứng minh `FOR UPDATE` có tác dụng.
 - Test Create lỗi giữa chừng: item vi phạm CHECK (vd `quantity = 0`, gọi thẳng repo, bỏ qua handler) → trả lỗi VÀ bảng `orders` không có thêm dòng nào (transaction đã rollback).
 
 **File được sửa**: `internal/repository/postgres.go`, `internal/repository/postgres_test.go`, `internal/repository/memory_test.go` (chỉ để chuyển sang bộ test chung), `internal/repository/repotest_test.go` (bộ test chung, nếu tách file), `go.mod`, `go.sum`
@@ -564,3 +565,58 @@ Kiểm tra trên bản gộp `main` + `worker-backend`: merge không xung đột
 Trạng thái Stage 1: T-101, T-102, T-103, T-104, T-105 đều APPROVE. Sau khi Việt merge `worker-backend`, worker đổi status các task thành `done` ở lượt sau.
 
 Ghi chú cho Stage 2+ (chưa làm bây giờ): ID kiểu int64 vượt 2^53 thì JavaScript đọc sai (thấy ở `jq` làm tròn offset lớn). Với ID tự tăng thì không bao giờ tới mức đó; chỉ cần biết để trả lời phỏng vấn.
+
+## Review T-201 + T-202 (worker-devops, commit 824c5ec) — APPROVE, MERGE ĐƯỢC
+
+Kiểm tra trong compose project tạm `osreview`, cổng 55499 (`COMPOSE_PROJECT_NAME` ghi đè `name:`), để không đụng DB thật `order-service` đang chạy. Project tạm đã xóa sau khi kiểm tra.
+
+**T-201: Done khi ĐẠT**
+- `docker compose up -d --wait` → healthy sau ~3s. Ngay sau `--wait`, kết nối TCP từ máy vào được (migrate báo `no migration`, không phải `connection refused`).
+- `\l` thấy `orders` và `orders_test`.
+- Tạo bảng + 1 dòng → `down` → `up` → dòng vẫn còn. `down -v` xóa sạch.
+- Cổng chỉ bind `127.0.0.1`; dùng `$$` trong healthcheck; script init mount `:ro`. Chú thích về "init chỉ chạy lần đầu" đúng.
+- Thử bật DB trống và theo dõi: lúc đang khởi tạo, healthcheck báo `starting` và TCP bị từ chối; chỉ chuyển `healthy` khi TCP đã nhận kết nối. Không thấy race.
+
+**T-202: ĐẠT phần kiểm được; phần migrate chờ T-203**
+- `make db-psql` (gửi lệnh qua stdin) chạy được, vào đúng DB `orders`.
+- `make -n migrate-up migrate-test test-integration sqlc` in đúng lệnh; `make migrate-create` thiếu `name` → dừng với thông báo rõ.
+- `make test` không có `TEST_DATABASE_URL` trong môi trường → test tích hợp sẽ skip đúng ý.
+- Còn lại: `make migrate-up && make migrate-down && make migrate-up` kiểm khi T-203 merge (ghi vào review T-203).
+
+**`name: order-service`: CHẤP NHẬN.** Giải quyết đúng vấn đề: 3 worktree có tên thư mục khác nhau, nếu không đặt tên thì mỗi nơi tạo một container và tranh nhau cổng 5432. Hệ quả cần nhớ (quy tắc cho mọi worker):
+- DB dùng chung cho cả 3 worktree: `make db-down`/`make db-reset` ở bất kỳ đâu đều ảnh hưởng tất cả. `db-reset` (xóa dữ liệu) phải hỏi Việt trước.
+- `make test-integration` TRUNCATE `orders_test`: KHÔNG chạy cùng lúc từ hai worktree, nếu không test sẽ fail ngẫu nhiên.
+- Stage sau, khi một nhánh có thêm service (Redis...) mà nhánh khác chưa có, `up` từ nhánh cũ sẽ cảnh báo "orphan containers". Đó chỉ là cảnh báo, KHÔNG thêm `--remove-orphans` (sẽ xóa service của nhánh kia).
+
+**Không export `TEST_DATABASE_URL`: CHẤP NHẬN.** Lý do đúng: `make test` phải chạy được khi không có Docker; chỉ `test-integration` truyền biến này.
+
+**Góp ý không chặn merge** (làm khi có task chạm vào Makefile/compose):
+- `DATABASE_URL ?=` đang ghi cứng `5432`. Đổi `POSTGRES_PORT` mà quên sửa URL thì api kết nối sai cổng. Nếu ghép từ biến (`postgres://$(POSTGRES_USER):$(POSTGRES_PASSWORD)@localhost:$(POSTGRES_PORT)/$(POSTGRES_DB)?sslmode=disable`) thì chỉ cần sửa một chỗ.
+- Healthcheck có thể thêm `-h 127.0.0.1` để chắc chắn chỉ báo healthy khi Postgres nhận kết nối TCP. Lần kiểm tra này không gặp lỗi, nên chỉ là phòng xa.
+
+## Review Stage 2: T-201, T-202 (worker-devops, 824c5ec) + T-203..T-206 (worker-backend, 24026f1..371287f) — APPROVE, MERGE ĐƯỢC
+
+Kiểm tra trên bản gộp `main` + `worker-devops` + `worker-backend`, compose project riêng `osreview` (cổng 55499) để không đụng DB dùng chung; đã `down -v` project tạm sau khi xong.
+- Merge không xung đột. `gofmt -l .` sạch; `go vet ./...` sạch; `go test -race ./...` (không có DB) xanh, test Postgres SKIP đúng ý.
+- `sqlc generate` chạy lại không đổi file nào trong `internal/db`.
+- `docker compose up -d --wait` healthy; `make migrate-up` → `migrate-down` → `migrate-up` chạy không lỗi (phần còn lại của T-202 giờ đã ĐẠT).
+- `make test-integration` xanh; `-v` thấy `TestPostgresRepository`, `TestPostgresConcurrentUpdateStatus`, `TestPostgresCreateRollback` đều PASS, không SKIP.
+- `make run` (Postgres) + `make smoke`: PASS, chạy 2 lần liên tiếp đều PASS. Tắt api rồi bật lại: `GET /orders/{id}` vẫn 200 (dữ liệu nằm trong DB). Items giữ đúng thứ tự gửi lên; list `[3,2,1]`; offset `MaxInt64` → `[]`.
+- Khởi động lỗi: thiếu `DATABASE_URL` → exit 1. DB không trả lời (IP không tồn tại) → exit 1 sau đúng 5s, không treo. URL sai có mật khẩu → mật khẩu KHÔNG xuất hiện trong log.
+
+**4 điểm worker-backend nêu: CHẤP NHẬN cả 4, spec đã sửa theo**
+1. **Test FOR UPDATE, cả hai goroutine cùng sang `paid`**: worker đúng, spec cũ của lead SAI (paid→cancelled hợp lệ, nên nếu `paid` chạy trước thì cả hai đều thành công dù có khóa → test fail ngẫu nhiên). Lead tự kiểm chứng: xóa `FOR UPDATE` trong bản sao tạm của code sqlc thì test FAIL ngay lượt 1 ("2 thành công, 0 xung đột"). Vậy test bắt được đúng lỗi nó cần bắt. Đã sửa mô tả T-205.
+2. **pgx v5.8.0 + `GOTOOLCHAIN=local`**: đúng. Không ghim thì `go get` kéo pgx mới, Go tự đòi toolchain 1.25. Đã ghi vào mục "Thư viện". Lưu ý cho Stage 7: CI phải dùng Go 1.24 (đọc từ `go.mod`).
+3. **`::bigint` cho LIMIT/OFFSET**: đúng, và có case test `offset vượt int32` trong bộ test chung (chạy cho cả Memory và Postgres). Đã ghi vào mục "Truy vấn".
+4. **`enable_bitmapscan = off`**: đúng. Lead chạy lại: chỉ tắt seqscan thì ra `Bitmap Heap Scan` + `Sort`; tắt thêm bitmapscan thì ra `Index Scan using orders_user_created_idx`, không có `Sort`. Đã ghi đính chính vào mục "Index" của spec chung (không sửa trong khối T-203 để tránh xung đột merge).
+
+**Từng task**
+- **T-201, T-202**: APPROVE (xem review trước). Phần migrate của T-202 giờ đã kiểm xong.
+- **T-203**: APPROVE. CHECK đủ, IDENTITY, 2 index đúng spec; file down đúng thứ tự, không dùng CASCADE. Chú thích "không sửa migration đã chạy, tạo migration mới" rất đáng nhớ.
+- **T-204**: APPROVE. `ANY(@order_ids::bigint[])` tránh N+1; override `timestamptz → time.Time` hợp lý vì mọi cột đều NOT NULL. Code sinh ra đã commit.
+- **T-205**: APPROVE. Bộ test chung `runRepositoryTests` chạy cho cả hai bản cài đặt; `defer tx.Rollback` ngay sau `Begin`; `.UTC()` ở `toOrder`, có test `TimesAreUTC` riêng.
+- **T-206**: APPROVE. Tách `run()` để `defer pool.Close()` vẫn chạy khi lỗi (vì `os.Exit` bỏ qua mọi defer); `statementTimeout < writeTimeout` ghi bằng hằng số kèm chú thích.
+
+**Ghi chú nhỏ, không chặn**
+- `CreateOrderItem` INSERT từng item một (đã đánh dấu `ponytail:`, nói rõ khi nào đổi sang `:copyfrom`). Đủ dùng.
+- `created_at` = `now()` = thời điểm BẮT ĐẦU transaction. Hai đơn tạo trong cùng một transaction sẽ trùng `created_at`; `id DESC` lo phần thứ tự. Câu hỏi phỏng vấn hay.
