@@ -6,18 +6,18 @@ Quy ước chung cho mọi task:
 - Xong: chạy `go vet ./...` và `go test ./...`, commit trên nhánh của mình, đổi status thành `review`.
 - Với `TASKS.md`, worker CHỈ được sửa dòng tiêu đề (status) và mục **Review note** của task mình. Lead KHÔNG sửa trong khối task; lead ghi nhận xét ở mục "Lead review" cuối file. Vì vậy các bên không sửa cùng dòng, merge không xung đột.
 - Chú thích tiếng Việt cho mọi hàm, struct, logic quan trọng (theo CLAUDE.md).
-- Không thêm thư viện ngoài danh sách trong CLAUDE.md. Stage 0–1 chỉ cần `github.com/go-chi/chi/v5`.
+- Không thêm thư viện ngoài danh sách trong CLAUDE.md. Stage 0–1 chỉ cần `github.com/go-chi/chi/v5`; Stage 2 thêm `github.com/jackc/pgx/v5`.
 
 Phân vùng file (để hai worker không đụng nhau):
-- worker-backend: `go.mod`, `go.sum`, `cmd/`, `internal/`
-- worker-devops: `Makefile`, `.gitignore`, `README.md`, `scripts/`
+- worker-backend: `go.mod`, `go.sum`, `cmd/`, `internal/`, `migrations/`, `queries/`, `sqlc.yaml`
+- worker-devops: `Makefile`, `.gitignore`, `README.md`, `scripts/`, `docker-compose.yml`, `.env.example`
 - lead: `TASKS.md`
 
 ---
 
 # Stage 0 — Khung dự án
 
-## T-001 | Stage 0 | assignee: worker-backend | status: review
+## T-001 | Stage 0 | assignee: worker-backend | status: done
 **Goal**
 Khởi tạo Go module và hai điểm vào chương trình (entrypoint), chưa có logic.
 - `go mod init` với module path `github.com/<github-user>/order-service` (hỏi Việt tên GitHub; chưa có thì ghi BLOCKED).
@@ -281,6 +281,198 @@ Luồng chạy:
 - Script giả định response POST/GET/PATCH trả thẳng object order (`.id`, `.status`, `.total`), không bọc trong `{"data": ...}`. Spec chỉ nói rõ dạng bọc cho list; nếu T-103 bọc cả đơn lẻ thì phải sửa các biểu thức jq.
 - Chạy smoke nhiều lần trên cùng server: bước 3 vẫn đúng (chỉ cần ≥1 đơn), nhưng nếu đã có hơn 999999999 đơn thì bước 6 sai. Với in-memory thì không xảy ra; sang Postgres có dữ liệu thật cần chọn id khác.
 - Thiếu `|| fail` sau curl: `set -e` sẽ dừng script khi server chưa chạy mà không in bước nào hỏng. Đừng xoá phần này khi sửa script.
+
+---
+
+# Stage 2 — PostgreSQL thật
+
+Thiết kế chung cho Stage 2 (lead quyết, worker làm theo):
+
+**Không đổi so với Stage 1**
+- Interface `repository.OrderRepository` giữ NGUYÊN chữ ký 4 hàm. Handler và bảng "Định dạng response (CHỐT)" không đổi. `make smoke` phải PASS y như cũ.
+- `MemoryRepository` vẫn giữ lại, dùng cho test handler (không cần DB).
+
+**Thư viện** (đều có trong CLAUDE.md): `github.com/jackc/pgx/v5` (gồm `pgxpool`), sqlc (sinh code, không phải thư viện runtime), golang-migrate (dùng bằng CLI, KHÔNG import vào code Go).
+- Không dùng testcontainers (không có trong danh sách). Test tích hợp chạy với Postgres của docker-compose.
+
+**Schema**
+- Chỉ 2 bảng: `orders`, `order_items`.
+- Bảng `users`: để Stage 3 (cùng lúc với register/login). Lý do: Stage 2 chưa có API tạo user; nếu thêm khóa ngoại `orders.user_id → users` bây giờ thì `POST /orders` với `user_id: 1` sẽ lỗi. Stage 3 thêm bảng `users` và khóa ngoại.
+- `orders`:
+  - `id BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY` (chuẩn SQL mới, thay cho `BIGSERIAL`)
+  - `user_id BIGINT NOT NULL CHECK (user_id > 0)`
+  - `status TEXT NOT NULL CHECK (status IN ('pending','paid','shipped','cancelled'))`
+  - `total BIGINT NOT NULL CHECK (total >= 0)`
+  - `created_at`, `updated_at`: `TIMESTAMPTZ NOT NULL DEFAULT now()`
+- `order_items`:
+  - `id BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY`
+  - `order_id BIGINT NOT NULL REFERENCES orders(id) ON DELETE CASCADE`
+  - `product_id BIGINT NOT NULL CHECK (product_id > 0)`
+  - `quantity BIGINT NOT NULL CHECK (quantity > 0)`
+  - `price BIGINT NOT NULL CHECK (price >= 0)`
+- Tiền vẫn là số nguyên VND (`BIGINT`), không dùng `NUMERIC`/float.
+- CHECK constraint là lớp bảo vệ thứ hai (handler đã validate). Nếu code có bug thì DB vẫn chặn được dữ liệu sai.
+
+**Index**
+- `CREATE INDEX orders_user_created_idx ON orders (user_id, created_at DESC, id DESC);` cho truy vấn "đơn của một user, mới nhất trước" (Stage 3 dùng khi mỗi user chỉ xem đơn của mình).
+- `CREATE INDEX order_items_order_id_idx ON order_items (order_id);` Lý do: Postgres KHÔNG tự tạo index cho khóa ngoại, nên thiếu index này thì lấy items của một đơn phải quét cả bảng.
+- Ở Stage 2 list chưa lọc theo user, nên list toàn bộ sẽ quét bảng rồi sắp xếp. Chấp nhận, vì list toàn bộ chỉ tồn tại tới Stage 3. Chưa thêm index theo `status`: API chưa có lọc theo status.
+
+**Truy vấn**
+- List: `ORDER BY created_at DESC, id DESC LIMIT $1 OFFSET $2` (đúng như spec Stage 1).
+- Items của một trang đơn: lấy bằng MỘT câu `WHERE order_id = ANY($1) ORDER BY order_id, id`, không gọi một câu cho mỗi đơn (lỗi N+1 query: 20 đơn → 21 câu SQL).
+- Items trả theo đúng thứ tự client gửi lên (`ORDER BY id`).
+
+**Transaction**
+- Create: INSERT `orders` + INSERT các `order_items` trong MỘT transaction. Lỗi giữa chừng → rollback, không có đơn thiếu item.
+- UpdateStatus: đọc–kiểm tra–ghi trong MỘT transaction và khóa dòng:
+  1. `BEGIN`
+  2. `SELECT status FROM orders WHERE id = $1 FOR UPDATE` (khóa dòng; transaction khác muốn đổi đơn này phải chờ). Không có dòng → `ErrNotFound`.
+  3. `CanTransition(from, to)` sai → rollback, trả `ErrInvalidTransition`.
+  4. `UPDATE orders SET status = $2, updated_at = now() WHERE id = $1 RETURNING ...`
+  5. `COMMIT`
+- Luôn `defer tx.Rollback(ctx)` ngay sau `Begin`. Rollback sau khi đã commit thì không làm gì, nên an toàn.
+
+**Thời gian**
+- Repository trả `CreatedAt`/`UpdatedAt` đã gọi `.UTC()`. pgx trả `time.Time` theo múi giờ máy (WSL có thể là +07:00), nên quên `.UTC()` thì JSON ra `+07:00` thay vì `Z`, sai bảng CHỐT.
+
+**Timeout**
+- `statement_timeout = 5s`: đặt trên pool (`cfg.ConnConfig.RuntimeParams["statement_timeout"] = "5000"`). Câu SQL chạy quá 5s thì Postgres tự hủy và trả lỗi, handler trả 500.
+- Mọi truy vấn dùng `r.Context()`: client ngắt kết nối thì truy vấn bị hủy theo.
+- Quy tắc: `statement_timeout (5s) < WriteTimeout (10s)`. WriteTimeout phải lớn hơn thời gian truy vấn chậm nhất. Nếu ngược lại, server cắt kết nối trước khi handler kịp trả lỗi, và client chỉ thấy kết nối đứt, không có response.
+- Ping DB lúc khởi động (timeout 5s). Không kết nối được thì log lỗi và `exit 1` (biết lỗi ngay, không đợi tới request đầu tiên).
+
+**Cấu hình (biến môi trường)**
+- `DATABASE_URL`: BẮT BUỘC cho api. Thiếu thì log lỗi rõ ràng rồi `exit 1`. Không lùi về in-memory, vì lùi âm thầm sẽ làm mất dữ liệu mà không ai biết.
+- `TEST_DATABASE_URL`: test tích hợp dùng biến này. Không có thì `t.Skip`, để `go test ./...` vẫn chạy được trên máy không có Docker.
+- Dev và test dùng HAI database khác nhau (`orders`, `orders_test`) trên cùng container: test TRUNCATE bảng sẽ không xóa dữ liệu dev.
+- Giá trị local mẫu (chỉ dùng cho máy dev, không phải secret production):
+  - `DATABASE_URL=postgres://order:order@localhost:5432/orders?sslmode=disable`
+  - `TEST_DATABASE_URL=postgres://order:order@localhost:5432/orders_test?sslmode=disable`
+
+**Phân vùng file Stage 2**
+- worker-backend: `migrations/`, `queries/`, `sqlc.yaml`, `internal/`, `cmd/`, `go.mod`, `go.sum`
+- worker-devops: `docker-compose.yml`, `.env.example`, `scripts/`, `Makefile`, `.gitignore`, `README.md`
+
+Thứ tự phụ thuộc: T-201 (DB chạy) → T-202 (lệnh make). Song song: T-203 → T-204 → T-205 → T-206 (backend). Cuối cùng T-207 (devops chạy thử toàn bộ).
+
+## T-201 | Stage 2 | assignee: worker-devops | status: todo
+**Goal**
+`docker-compose.yml` chỉ có service `postgres`:
+- Image `postgres:17-alpine`. User/password/db lấy từ biến môi trường, có giá trị mặc định khớp `.env.example`.
+- Cổng chỉ bind vào máy local: `127.0.0.1:${POSTGRES_PORT:-5432}:5432`. KHÔNG mở `0.0.0.0` (database không bao giờ được mở ra ngoài).
+- Named volume `pgdata` để dữ liệu còn sau khi `down`.
+- Healthcheck bằng `pg_isready`.
+- Script init `scripts/db-init/01-create-test-db.sql` mount vào `/docker-entrypoint-initdb.d/`, tạo database `orders_test`. Lưu ý trong chú thích: script init CHỈ chạy lần đầu khi volume còn trống.
+
+`.env.example`: `POSTGRES_USER`, `POSTGRES_PASSWORD`, `POSTGRES_DB`, `POSTGRES_PORT`, `DATABASE_URL`, `TEST_DATABASE_URL`, `PORT`. Mỗi biến một dòng chú thích. `.env` đã có trong `.gitignore`.
+
+**File được sửa**: `docker-compose.yml`, `.env.example`, `scripts/db-init/01-create-test-db.sql`
+**File KHÔNG được sửa**: `Makefile`, `migrations/**`, `queries/**`, `internal/**`, `cmd/**`, `go.mod`, `TASKS.md` (trừ status và Review note)
+**Done khi**
+- `docker compose up -d --wait` → service `healthy`.
+- `docker compose exec postgres psql -U order -l` thấy cả `orders` và `orders_test`.
+- `docker compose down` rồi `up` lại: dữ liệu còn. `docker compose down -v` thì mất (ghi rõ trong chú thích là lệnh phá hủy).
+**Review note**: (worker ghi)
+
+## T-202 | Stage 2 | assignee: worker-devops | status: todo
+**Goal**
+Thêm target Makefile (mỗi target một dòng chú thích tiếng Việt, khai báo `.PHONY`):
+- Đọc `.env` nếu có: `-include .env` + `export`. Chưa có `.env` thì dùng giá trị mặc định giống `.env.example`.
+- `db-up` (`docker compose up -d --wait`), `db-down` (giữ volume), `db-psql` (mở psql trong container).
+- `db-reset`: `down -v` rồi `up`. Chú thích ghi rõ: XÓA HẾT dữ liệu.
+- `migrate-up`, `migrate-down` (lùi 1 bước), `migrate-create name=...` (`migrate create -ext sql -dir migrations -seq $(name)`). Chạy trên `DATABASE_URL`.
+- `migrate-test`: `migrate-up` trên `TEST_DATABASE_URL`.
+- `sqlc`: `sqlc generate`.
+- `test-integration`: `migrate-test` rồi `TEST_DATABASE_URL=... go test -race -count=1 ./...`.
+- `run` giữ nguyên (biến từ `.env` đã được export).
+
+**File được sửa**: `Makefile`
+**File KHÔNG được sửa**: `docker-compose.yml` (của T-201, đã xong thì sửa qua task mới), `migrations/**`, `internal/**`, `cmd/**`, `go.mod`
+**Phụ thuộc**: T-201. Chạy thật `migrate-*` cần T-203 đã merge; viết trước được.
+**Done khi**: `make db-up`, `make db-psql`, `make db-down` chạy được; `make -n migrate-up migrate-test test-integration sqlc` in đúng lệnh; sau khi T-203 merge thì `make migrate-up && make migrate-down && make migrate-up` chạy không lỗi.
+**Review note**: (worker ghi)
+
+## T-203 | Stage 2 | assignee: worker-backend | status: todo
+**Goal**
+Migration đầu tiên (golang-migrate, đánh số tuần tự):
+- `migrations/000001_create_orders.up.sql`: 2 bảng + CHECK + 2 index đúng như mục "Schema" và "Index" ở trên.
+- `migrations/000001_create_orders.down.sql`: xóa đúng những gì file up đã tạo, theo thứ tự ngược lại (`order_items` trước `orders`).
+- Chú thích SQL (`--`) tiếng Việt: vì sao IDENTITY, vì sao index `order_id`, vì sao `DESC` trong index.
+
+**File được sửa**: `migrations/000001_create_orders.up.sql`, `migrations/000001_create_orders.down.sql`
+**File KHÔNG được sửa**: `internal/**`, `cmd/**`, `Makefile`, `docker-compose.yml`
+**Phụ thuộc**: không (chạy thử cần Postgres; trước khi T-201 merge thì dùng `docker run` tạm).
+**Done khi**
+- `migrate up`, `migrate down 1`, `migrate up` trên DB trống đều chạy không lỗi.
+- Trong psql: INSERT đơn có `status='done'` hoặc `total=-1` bị CHECK chặn; xóa một đơn thì items bị xóa theo (CASCADE).
+- `EXPLAIN SELECT * FROM orders WHERE user_id = 1 ORDER BY created_at DESC, id DESC LIMIT 20;` sau khi `SET enable_seqscan = off;` thấy `Index Scan using orders_user_created_idx` và KHÔNG có node `Sort`. Dán kết quả EXPLAIN vào Review note. (Bảng ít dòng thì Postgres vẫn chọn quét cả bảng vì rẻ hơn, nên mới cần `enable_seqscan = off` để kiểm tra.)
+**Review note**: (worker ghi)
+
+## T-204 | Stage 2 | assignee: worker-backend | status: todo
+**Goal**
+Cấu hình sqlc và viết câu SQL:
+- `sqlc.yaml`: engine postgresql, schema = `migrations/`, queries = `queries/`, sinh Go ra `internal/db` (package `db`), `sql_package: pgx/v5`, `emit_json_tags: false` (struct sinh ra không trả thẳng ra API; repository tự chuyển sang `repository.Order`).
+- `queries/orders.sql`: `CreateOrder`, `CreateOrderItem`, `GetOrder`, `ListOrders` (`ORDER BY created_at DESC, id DESC LIMIT/OFFSET`), `ListItemsByOrderIDs` (`WHERE order_id = ANY(@order_ids::bigint[]) ORDER BY order_id, id`), `GetOrderStatusForUpdate` (`SELECT status ... FOR UPDATE`), `UpdateOrderStatus` (`RETURNING *`).
+- Code sinh ra trong `internal/db/` ĐƯỢC commit (build không cần cài sqlc). Không sửa tay file sinh ra.
+
+**File được sửa**: `sqlc.yaml`, `queries/orders.sql`, `internal/db/**` (sinh ra), `go.mod`, `go.sum`
+**File KHÔNG được sửa**: `migrations/**` (của T-203), `internal/repository/**`, `internal/handler/**`, `cmd/**`, `Makefile`
+**Phụ thuộc**: T-203.
+**Done khi**: `sqlc generate` không lỗi và chạy lại không đổi file nào (`git status` sạch); `go build ./...` và `go vet ./...` sạch.
+**Review note**: (worker ghi)
+
+## T-205 | Stage 2 | assignee: worker-backend | status: todo
+**Goal**
+`PostgresRepository` cài `OrderRepository` bằng `pgxpool.Pool` + code sqlc. Làm đúng các mục "Transaction", "Truy vấn", "Thời gian" ở trên:
+- `NewPostgresRepository(pool *pgxpool.Pool)`; có dòng `var _ OrderRepository = (*PostgresRepository)(nil)`.
+- `pgx.ErrNoRows` → `ErrNotFound`. `ErrInvalidTransition` bọc bằng `%w` giống bản in-memory.
+- List luôn trả `[]` (không trả nil), mỗi đơn có đủ items.
+
+**Test chung cho cả hai bản cài đặt**: chuyển các test trong `memory_test.go` thành hàm dùng chung, ví dụ `runRepositoryTests(t, newRepo func(t *testing.T) OrderRepository)`. Chạy bộ test đó cho cả Memory và Postgres. Hai bản phải qua CÙNG một bộ test: đây là cách chứng minh "đổi bản cài đặt mà handler không cần biết".
+- Bản Postgres: đọc `TEST_DATABASE_URL`, không có thì `t.Skip`. Trước mỗi test chạy `TRUNCATE orders, order_items RESTART IDENTITY CASCADE` (id lại bắt đầu từ 1, để test kiểm tra ID dùng chung được).
+- Thêm test riêng cho Postgres: 2 goroutine cùng đổi một đơn `pending`, một sang `paid` và một sang `cancelled` → đúng MỘT thành công, cái còn lại nhận `ErrInvalidTransition`; trạng thái cuối khớp với cái thành công. Đây là test chứng minh `FOR UPDATE` có tác dụng.
+- Test Create lỗi giữa chừng: item vi phạm CHECK (vd `quantity = 0`, gọi thẳng repo, bỏ qua handler) → trả lỗi VÀ bảng `orders` không có thêm dòng nào (transaction đã rollback).
+
+**File được sửa**: `internal/repository/postgres.go`, `internal/repository/postgres_test.go`, `internal/repository/memory_test.go` (chỉ để chuyển sang bộ test chung), `internal/repository/repotest_test.go` (bộ test chung, nếu tách file), `go.mod`, `go.sum`
+**File KHÔNG được sửa**: `internal/repository/order.go` (interface giữ nguyên), `internal/repository/memory.go`, `internal/handler/**`, `internal/db/**` (chỉ sinh bằng sqlc), `migrations/**`, `cmd/**`, `Makefile`
+**Phụ thuộc**: T-204. Cần T-201 + T-202 để chạy `make test-integration`.
+**Done khi**
+- `go test -race ./...` KHÔNG có `TEST_DATABASE_URL`: xanh, test Postgres hiện SKIP.
+- `make test-integration`: xanh, test Postgres chạy thật (không SKIP; kiểm tra bằng `-v`).
+- `gofmt`, `go vet` sạch.
+**Review note**: (worker ghi)
+
+## T-206 | Stage 2 | assignee: worker-backend | status: todo
+**Goal**
+Nối Postgres vào `cmd/api/main.go` theo mục "Timeout" và "Cấu hình":
+- Đọc `DATABASE_URL` (thiếu → log + `exit 1`).
+- `pgxpool.ParseConfig` → đặt `statement_timeout` = 5000 ms → `pgxpool.NewWithConfig` → `Ping` với timeout 5s (lỗi → log + `exit 1`) → `defer pool.Close()`.
+- Thay `NewMemoryRepository()` bằng `NewPostgresRepository(pool)`. Handler không đổi.
+- Giữ `WriteTimeout` 10s. Chú thích ghi quy tắc `statement_timeout < WriteTimeout`.
+- Log lúc khởi động KHÔNG được in `DATABASE_URL` (chứa mật khẩu).
+
+**File được sửa**: `cmd/api/main.go`, `go.mod`, `go.sum`
+**File KHÔNG được sửa**: `internal/**`, `migrations/**`, `Makefile`, `docker-compose.yml`
+**Phụ thuộc**: T-205.
+**Done khi**
+- Không có `DATABASE_URL` → thoát mã 1 với log rõ ràng.
+- DB tắt (`make db-down`) → `make run` thoát mã 1 sau ≤ 5s, không treo.
+- `make db-up && make migrate-up && make run`, rồi `make smoke` PASS. Tắt api, bật lại: `GET /orders/{id}` của đơn vừa tạo vẫn trả 200 (dữ liệu đã nằm trong DB).
+**Review note**: (worker ghi)
+
+## T-207 | Stage 2 | assignee: worker-devops | status: todo
+**Goal**
+Chạy thử toàn bộ luồng Stage 2 trên máy sạch và cập nhật README:
+- Mục "Cách chạy": `cp .env.example .env` → `make db-up` → `make migrate-up` → `make run` → `make smoke`. Thêm `make test-integration`.
+- Mục "Quyết định thiết kế": 3 gạch đầu dòng ngắn: transaction + `FOR UPDATE` cho đổi trạng thái, index `(user_id, created_at DESC, id DESC)`, tiền là `BIGINT` VND.
+- Nếu `scripts/smoke.sh` cần sửa để chạy nhiều lần trên DB có sẵn dữ liệu thì sửa (bước 6 dùng id 999999999 vẫn ổn).
+
+**File được sửa**: `README.md`, `scripts/smoke.sh`
+**File KHÔNG được sửa**: `internal/**`, `cmd/**`, `migrations/**`, `docker-compose.yml`, `Makefile`
+**Phụ thuộc**: T-202, T-206 đã merge.
+**Done khi**: làm theo đúng README từ `make db-reset` (DB trống) tới `make smoke` PASS mà không phải gõ lệnh nào ngoài README; `make test-integration` xanh. Chạy `make smoke` 2 lần liên tiếp đều PASS.
+**Review note**: (worker ghi)
 
 ---
 
