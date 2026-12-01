@@ -21,3 +21,27 @@ JWT là token "tự chứa": server không lưu gì, nên không thu hồi đư�
 Khi nhận SIGTERM (Docker/Kubernetes gửi trước khi dừng container), `srv.Shutdown` ngừng nhận kết nối mới và đợi request đang chạy xong (tối đa 10s), rồi mới thoát. Request đang dở không bị cắt ngang.
 
 DB phải đóng sau, vì các request đang chạy vẫn cần pool. Đóng pool trước thì chúng lỗi 500 giữa chừng. Trong code, `defer pool.Close()` chạy khi `run()` trả về, tức là sau `Shutdown`.
+
+## Stage 4: Redis, cache-aside và rate limit
+
+**1. Cache-aside là gì? Khi cập nhật đơn, vì sao XÓA key chứ không ghi giá trị mới vào cache?**
+
+Cache-aside: app đọc cache trước. Có (hit) thì trả luôn; không có (miss) thì đọc DB rồi ghi vào cache với TTL.
+
+Khi cập nhật thì xóa key, vì ghi đè dễ sai khi có nhiều request song song. Ví dụ: request A và B cùng cập nhật, A ghi DB trước nhưng ghi cache sau B. Cache giữ giá trị cũ của A trong khi DB có giá trị của B. Xóa key thì lần đọc sau tự lấy giá trị đúng từ DB.
+
+Vẫn còn một race nhỏ: A đọc DB ra giá trị cũ → B cập nhật và xóa key → A ghi giá trị cũ vào cache. TTL 60s giới hạn thời gian dữ liệu cũ này tồn tại. Xem `internal/cache/order.go`.
+
+**2. Redis sập thì API ra sao? Vì sao timeout của Redis phải nhỏ hơn WriteTimeout?**
+
+Cache: đọc lỗi thì đọc thẳng DB, ghi/xóa lỗi thì chỉ log. Rate limit: lỗi thì cho qua (fail-open). Đánh đổi của fail-open: lúc Redis sập thì mất lớp chống dò mật khẩu, nhưng người dùng vẫn đăng nhập được.
+
+Fail-open chỉ có ý nghĩa nếu lỗi đến NHANH. Nếu client Redis chờ dial 5s × nhiều lần retry, request treo lâu hơn `WriteTimeout` 10s, server cắt kết nối, client không nhận được gì. Vì vậy dial 1s, đọc/ghi 500ms, không retry. Quy tắc chung: timeout của mọi phụ thuộc < timeout của cả request.
+
+**3. Rate limit fixed window hoạt động thế nào, nhược điểm là gì, và vì sao không tin `X-Forwarded-For`?**
+
+Mỗi IP có một bộ đếm cho từng khung 60s: `INCR` + `EXPIRE` trong một pipeline. Vượt 10 thì trả 429 kèm `Retry-After`.
+
+Nhược điểm: quanh ranh giới hai khung có thể lọt tới 2× giới hạn (10 request cuối phút này + 10 request đầu phút sau). Sliding window khắc phục được, đổi lại phức tạp hơn.
+
+`X-Forwarded-For` do client tự gửi, nên mỗi request giả một IP là vượt giới hạn. Chỉ tin header này khi đứng sau reverse proxy của mình và proxy ghi đè header (Stage 8).

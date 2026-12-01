@@ -48,3 +48,57 @@
 5. `cmd/api/main.go`: config và graceful shutdown.
 6. `internal/repository/repotest_test.go`: test phân quyền chạy cho cả Memory lẫn Postgres.
 7. `INTERVIEW.md`, phần Stage 3.
+
+## Stage 4: Redis cache-aside và rate limit login (tag `stage-4`)
+
+### Đã làm
+- Service `redis:7-alpine` trong docker-compose:
+  - Chỉ mở ở 127.0.0.1, có healthcheck.
+  - Không lưu xuống đĩa, vì đây chỉ là cache.
+  - Container Postgres cũ KHÔNG bị tạo lại, dữ liệu dev còn nguyên.
+- `internal/cache`: `CachedOrderRepository` bọc repository, cache `GET /orders/{id}` trong 60s.
+  - Đổi trạng thái đơn thì xóa key.
+  - Giữ đúng phân quyền: user khác đọc trúng cache vẫn nhận 404.
+  - Redis lỗi thì đọc DB.
+- `internal/ratelimit`: giới hạn `POST /auth/login` 10 lần/phút/IP.
+  - Vượt giới hạn trả 429 kèm `Retry-After`.
+  - Redis lỗi thì cho qua (fail-open).
+  - Không tin header `X-Forwarded-For`.
+- Config thêm `REDIS_URL`. Timeout Redis ngắn (dial 1s, đọc/ghi 500ms).
+- Thứ tự đóng khi tắt: HTTP server → Redis → Postgres.
+- Makefile:
+  - `test-integration` truyền thêm `TEST_REDIS_URL` (DB số 1 của Redis).
+  - Thêm target `make redis-cli`.
+- Smoke có 13 bước, thêm bước "GET sau PATCH → paid" để kiểm cache được xóa đúng.
+- Thư viện mới: `github.com/redis/go-redis/v9` v9.22.0, bản cuối còn chạy với Go 1.24.
+
+### Kết quả kiểm tra (trên bản gộp, trước khi merge)
+
+| Kiểm tra | Kết quả |
+|---|---|
+| merge 2 nhánh | không xung đột |
+| `gofmt -l .` / `go vet ./...` | sạch |
+| `go test -race ./...` | xanh (auth, cache, config, handler, ratelimit, repository) |
+| `make test-integration` | xanh; chạy `-v` có đủ biến thì 0 test SKIP |
+| api PORT=8082 + `make smoke` | PASS 13/13, chạy 2 lần |
+| key cache | TTL 60 sau GET, mất sau PATCH |
+| login lượt thứ 11 trong 1 phút | 429 |
+| SIGTERM | `shutdown complete`, exit 0 |
+
+### Vấn đề đã biết
+- **Test rate limit** có thể fail nếu chạy đúng lúc chuyển phút. Chạy lại là qua.
+- **Redis khởi động lại:** request đầu tiên sau đó có thể gặp kết nối chết. Request vẫn fail-open và có log warn.
+- **Volume không tên:** image Redis tự tạo một anonymous volume rỗng. Thêm `tmpfs: /data` nếu muốn bỏ.
+- **Cổng 8080:** vẫn bị một tiến trình `api` khác chiếm (không phải của lead, nên lead không tắt). Lead kiểm tra ở cổng 8082. Nếu chạy ở cổng khác 8080 thì nhớ đặt `BASE_URL` cho `make smoke` khớp `PORT`, kẻo smoke gọi nhầm server khác.
+- **Trạng thái sau khi xong:** container `order-service-postgres-1` và `order-service-redis-1` vẫn chạy. Lead và các worker không còn tiến trình api nào chạy.
+
+### File Việt nên đọc (theo thứ tự)
+1. `internal/cache/order.go`: cache-aside, vì sao xóa key, race còn lại, fail-open.
+2. `internal/ratelimit/ratelimit.go`: fixed window bằng `INCR` + `EXPIRE` trong pipeline.
+3. `internal/handler/ratelimit.go`: middleware 429, `Retry-After`, IP lấy từ `RemoteAddr`.
+4. `cmd/api/main.go`: timeout Redis, thứ tự đóng khi shutdown.
+5. `docker-compose.yml`: service redis.
+6. `INTERVIEW.md`, phần Stage 4.
+
+### Dừng ở đây
+Đã làm xong Stage 3 và Stage 4 như được giao. KHÔNG làm Stage 5.
