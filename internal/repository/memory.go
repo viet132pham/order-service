@@ -33,6 +33,14 @@ func NewMemoryRepository() *MemoryRepository {
 	return &MemoryRepository{orders: make(map[int64]Order)}
 }
 
+// now trả thời điểm hiện tại theo UTC, cắt tới micro giây.
+// UTC: JSON ra dạng "...Z" đúng RFC 3339 như bảng CHỐT, không phụ thuộc múi giờ máy chủ.
+// Micro giây: Postgres (Stage 2) chỉ lưu tới micro giây; cắt sẵn để format response
+// không đổi khi chuyển từ in-memory sang Postgres.
+func now() time.Time {
+	return time.Now().UTC().Truncate(time.Microsecond)
+}
+
 // cloneOrder trả bản sao của o với slice Items riêng.
 //
 // Vì sao cần: slice trong Go chỉ là "con trỏ" tới mảng bên dưới. Nếu lưu nguyên
@@ -49,7 +57,7 @@ func (r *MemoryRepository) Create(_ context.Context, o Order) (Order, error) {
 	defer r.mu.Unlock()
 
 	r.lastID++
-	now := time.Now().UTC()
+	now := now()
 	o.ID = r.lastID
 	o.CreatedAt = now
 	o.UpdatedAt = now
@@ -106,11 +114,11 @@ func (r *MemoryRepository) UpdateStatus(_ context.Context, id int64, to Status) 
 	}
 	if !CanTransition(o.Status, to) {
 		// %w bọc lỗi gốc để handler vẫn nhận ra bằng errors.Is(err, ErrInvalidTransition).
-		return Order{}, fmt.Errorf("%w: %s -> %s", ErrInvalidTransition, o.Status, to)
+		return Order{}, fmt.Errorf("%w: %s to %s", ErrInvalidTransition, o.Status, to)
 	}
 
 	o.Status = to
-	o.UpdatedAt = time.Now().UTC()
+	o.UpdatedAt = now()
 	r.orders[id] = o
 	return cloneOrder(o), nil
 }
