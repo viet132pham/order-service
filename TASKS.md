@@ -17,7 +17,7 @@ Phân vùng file (để hai worker không đụng nhau):
 
 # Stage 0 — Khung dự án
 
-## T-001 | Stage 0 | assignee: worker-backend | status: todo
+## T-001 | Stage 0 | assignee: worker-backend | status: review
 **Goal**
 Khởi tạo Go module và hai điểm vào chương trình (entrypoint), chưa có logic.
 - `go mod init` với module path `github.com/<github-user>/order-service` (hỏi Việt tên GitHub; chưa có thì ghi BLOCKED).
@@ -30,7 +30,20 @@ Khởi tạo Go module và hai điểm vào chương trình (entrypoint), chưa 
 **Done khi**
 - `go run ./cmd/api` và `go run ./cmd/worker` chạy, in đúng dòng log.
 - `go vet ./...` sạch.
-**Review note**: (lead ghi)
+**Review note**:
+_Worker ghi (theo yêu cầu của Việt):_
+Luồng chạy:
+1. `go.mod` khai báo module `github.com/viet132pham/order-service`, `go 1.24.0`. Chưa có dependency nên chưa có `go.sum`.
+2. `go run ./cmd/api` → Go build package `main` trong `cmd/api` → gọi `main()`.
+3. `main()` gọi `slog.Info("api starting")` → in `<thời gian> INFO api starting` ra stderr → hết hàm, chương trình thoát với mã 0.
+4. `go run ./cmd/worker` giống hệt, in `worker starting`.
+5. Hai binary tách riêng để sau này scale API và worker độc lập. Mọi package dùng chung sẽ nằm ở `internal/` (task sau mới tạo).
+6. Đã kiểm tra: cả hai lệnh `go run` in đúng log; `go vet ./...` sạch; `go test ./...` báo `[no test files]` (đúng, chưa có logic để test); `gofmt -l .` không báo file nào.
+
+3 chỗ dễ sai nhất:
+1. Module path sai (ví dụ để `<github-user>` hoặc sai tên GitHub) → mọi import `.../internal/...` sau này phải sửa hàng loạt. Đã dùng `github.com/viet132pham/order-service`.
+2. Dùng `slog` (in ra stderr kèm thời gian + mức log) chứ không phải `fmt.Println` (stdout). Script nào grep log từ stdout sẽ không thấy — cần `2>&1`.
+3. Không tạo thư mục rỗng `internal/...` vì git không lưu thư mục rỗng; Makefile của T-002 nên gọi `./cmd/api`, không gọi đường dẫn file `main.go`.
 
 ## T-002 | Stage 0 | assignee: worker-devops | status: todo
 **Goal**
