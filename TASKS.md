@@ -142,7 +142,7 @@ Object lỗi (mọi lỗi đều dùng format này, không có field khác):
 
 | Endpoint | Thành công | Lỗi |
 |---|---|---|
-| `POST /orders` | 201 + object order (`status` = `pending`, `total` do server tính) | 400 `VALIDATION_ERROR` (JSON sai cú pháp, field lạ, body > 1MB, `user_id <= 0`, không có item, `quantity <= 0`, `price < 0`) |
+| `POST /orders` | 201 + object order (`status` = `pending`, `total` do server tính) | 400 `VALIDATION_ERROR` (JSON sai cú pháp, field lạ, body > 1MB, `user_id <= 0`, không có item, `product_id <= 0`, `quantity <= 0`, `price < 0`, total tràn int64) |
 | `GET /orders/{id}` | 200 + object order | 400 `VALIDATION_ERROR` (id không phải số nguyên dương); 404 `NOT_FOUND` |
 | `GET /orders?limit=&offset=` | 200 + `{"data":[order...],"limit":n,"offset":n}`, mới nhất trước (xem "Thứ tự danh sách") | 400 `VALIDATION_ERROR` (limit không phải số, `< 1` hoặc `> 100`; offset không phải số hoặc `< 0`) |
 | `PATCH /orders/{id}/status` body `{"status":"paid"}` | 200 + object order đã cập nhật | 400 `VALIDATION_ERROR` (id sai, JSON sai, status không thuộc 4 giá trị); 404 `NOT_FOUND`; 409 `INVALID_TRANSITION` (status hợp lệ nhưng không được chuyển, kể cả chuyển sang chính nó) |
@@ -266,3 +266,39 @@ Luồng chạy:
 - Code: `set -euo pipefail`, `trap` xóa file tạm, `|| fail` sau curl, `jq -e`: tốt. `bash -n` OK. Makefile và README đúng phạm vi.
 - Khớp spec response đã chốt (object thẳng, list bọc, lỗi `{error, code}`). Thứ tự mới nhất trước không ảnh hưởng (bước 3 chỉ kiểm tra `length >= 1`).
 - Done khi CHƯA kiểm được: cần chạy `make run` + `make smoke` với API thật sau khi T-104 merge. Giữ status `review` đến lúc đó.
+
+## Review vòng 2: T-101..T-104 (worker-backend, đến commit 277654d) — CHANGES REQUESTED (1 lỗi chặn)
+
+Đã kiểm tra trên bản gộp `worker-backend` + `main`: merge không xung đột; `gofmt -l .` sạch; `go vet ./...` sạch; `go test -race ./...` xanh. Chạy server thật (`PORT=18090`), curl đủ 4 endpoint + 404/405, và `scripts/smoke.sh` PASS 6/6.
+
+### LỖI CHẶN: list chưa theo thứ tự mới nhất trước
+- Chạy thật: tạo 3 đơn rồi `GET /orders?limit=2` → `data[0].id = 1`. Spec CHỐT (commit d71e1f1 trên main) là mới nhất trước.
+- Nguyên nhân: nhánh chưa `git merge main` sau d71e1f1, nên worker đọc bảng CHỐT bản cũ ("id tăng dần"). Commit sửa T-101 (86afb2a) không đụng tới `List`.
+- Cần sửa:
+  1. `git merge main` TRƯỚC (bắt buộc theo CLAUDE.md).
+  2. `memory.go` `List`: duyệt `for id := r.lastID - int64(offset); id >= 1 && len(result) < limit; id--`. Sửa chú thích ở `memory.go` và ở interface (`order.go`) thành "mới nhất trước (created_at DESC, id DESC)".
+  3. `memory_test.go` `TestListPagination`: 5 đơn → trang đầu `{5,4}`, giữa `{3,2}`, cuối `{1}`, limit 100 `{5,4,3,2,1}`, offset âm `{5}`, offset 10 `{}`.
+  4. `order_test.go`: `list mặc định` → `wantList(20, 0, 2, 1)`, `list phân trang` (limit=1, offset=1) → `wantList(1, 1, 1)`, `limit=100` → `wantList(100, 0, 2, 1)`.
+  5. Sửa dòng 6 trong Review note của T-101.
+
+### Sửa thêm (nhỏ, cùng vòng)
+- Spec vừa bổ sung: `product_id <= 0` → 400 `VALIDATION_ERROR` (lỗ hổng do lead bỏ sót, worker đã nêu). Thêm 1 điều kiện trong `validateCreate` và 1 case test.
+
+### Phần làm thêm ngoài mô tả: CHẤP NHẬN cả 4
+- **Chặn tràn số total**: kiểm tra `quantity > (MaxInt64 - total) / price` trước khi nhân là đúng (không nhân trước rồi mới kiểm tra). Có case test. Đã thêm vào bảng CHỐT.
+- **Chặn body thừa sau object**: Decode lần hai phải ra `io.EOF` là cách chuẩn. Khoảng trắng/xuống dòng ở cuối vẫn qua, `{...}{}` → 400 (đã curl thử).
+- **ReadTimeout/WriteTimeout 10s, IdleTimeout 60s**: hợp lý. Lưu ý cho sau này: WriteTimeout phải lớn hơn thời gian xử lý lâu nhất của một handler, nếu không client nhận kết nối bị cắt mà không có response. Xem lại khi có Postgres (Stage 2).
+- **go.mod/go.sum trong commit T-103**: đúng, vì handler cần chi để biên dịch. Lỗi phân quyền file nằm ở spec (lead chỉ cho T-104 sửa go.mod), không phải lỗi worker.
+
+### Từng task
+- **T-101**: CHANGES REQUESTED (thứ tự list). Phần `now()` cắt tới micro giây, UTC: tốt, nghĩ trước cho Stage 2.
+- **T-102**: APPROVE. Đã có `codeMethodNotAllowed`; `writeInternalError` log kèm request_id và có test không lộ chi tiết lỗi.
+- **T-103**: CHANGES REQUESTED (test list theo thứ tự mới + `product_id`). Còn lại rất tốt: 47 case bao đủ bảng CHỐT, có repo giả cho nhánh 500 và cho list trả nil, tự kiểm chứng test case 1MB có tác dụng.
+- **T-104**: APPROVE. Done khi đạt: chạy thật, curl đủ 4 endpoint; thứ tự middleware và `Mount("/")` đúng; log có request id.
+
+## Review T-105 vòng 2 — APPROVE, DONE
+- Chạy `scripts/smoke.sh` với API thật (bản gộp worker-backend + main): 6/6 OK, `SMOKE TEST PASS`. Done khi ĐẠT.
+- Có thể merge (đã merge ở d76174e). Không cần sửa thêm.
+
+## Ghi chú quy trình (vòng 2)
+- Worker PHẢI `git merge main` trước mỗi lượt làm, kể cả lượt sửa theo review. Lần này bỏ bước đó nên làm theo spec cũ.
