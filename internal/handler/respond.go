@@ -5,6 +5,8 @@ import (
 	"encoding/json"
 	"log/slog"
 	"net/http"
+
+	"github.com/go-chi/chi/v5/middleware"
 )
 
 // Mã lỗi thống nhất trả cho client trong field "code".
@@ -13,8 +15,13 @@ const (
 	codeValidation        = "VALIDATION_ERROR"   // dữ liệu gửi lên sai → 400
 	codeNotFound          = "NOT_FOUND"          // không có tài nguyên → 404
 	codeInvalidTransition = "INVALID_TRANSITION" // sai luật chuyển trạng thái → 409
+	codeMethodNotAllowed  = "METHOD_NOT_ALLOWED" // đúng đường dẫn nhưng sai method → 405
 	codeInternal          = "INTERNAL"           // lỗi phía server → 500
 )
+
+// internalErrorMsg là câu DUY NHẤT trả cho client khi lỗi 500 (theo bảng CHỐT).
+// Không đưa err.Error() ra ngoài: có thể lộ câu SQL, tên bảng, đường dẫn file...
+const internalErrorMsg = "internal error"
 
 // errorResponse là format lỗi chung của toàn API:
 // {"error": "mô tả", "code": "VALIDATION_ERROR"}.
@@ -25,7 +32,7 @@ type errorResponse struct {
 
 // internalErrorBody là body cố định dùng khi chính việc mã hóa JSON bị lỗi.
 // Viết sẵn thành byte để chắc chắn gửi được, không phụ thuộc json.Marshal nữa.
-var internalErrorBody = []byte(`{"error":"internal server error","code":"INTERNAL"}` + "\n")
+var internalErrorBody = []byte(`{"error":"internal error","code":"INTERNAL"}` + "\n")
 
 // writeJSON mã hóa v thành JSON và gửi cho client với HTTP status cho trước.
 //
@@ -58,4 +65,18 @@ func writeJSON(w http.ResponseWriter, status int, v any) {
 // Lưu ý: msg sẽ hiện cho client, đừng đưa lỗi nội bộ (câu SQL, stack trace) vào đây.
 func writeError(w http.ResponseWriter, status int, code, msg string) {
 	writeJSON(w, status, errorResponse{Error: msg, Code: code})
+}
+
+// writeInternalError ghi CHI TIẾT lỗi vào log rồi trả 500 với câu chung "internal error".
+// Log kèm request_id (do middleware.RequestID gắn vào context) để tra cứu: client báo
+// lỗi lúc nào, dev tìm đúng dòng log đó. Chạy trong test không có middleware thì
+// request_id rỗng, không sao.
+func writeInternalError(w http.ResponseWriter, r *http.Request, err error) {
+	slog.Error("lỗi không lường trước",
+		"err", err,
+		"method", r.Method,
+		"path", r.URL.Path,
+		"request_id", middleware.GetReqID(r.Context()),
+	)
+	writeError(w, http.StatusInternalServerError, codeInternal, internalErrorMsg)
 }

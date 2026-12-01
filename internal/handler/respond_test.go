@@ -2,8 +2,10 @@ package handler
 
 import (
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 )
 
@@ -37,7 +39,8 @@ func TestWriteError(t *testing.T) {
 		{http.StatusBadRequest, codeValidation, "user_id phải > 0"},
 		{http.StatusNotFound, codeNotFound, "không tìm thấy đơn"},
 		{http.StatusConflict, codeInvalidTransition, "không thể chuyển shipped sang paid"},
-		{http.StatusInternalServerError, codeInternal, "lỗi hệ thống"},
+		{http.StatusMethodNotAllowed, codeMethodNotAllowed, "method not allowed"},
+		{http.StatusInternalServerError, codeInternal, internalErrorMsg},
 	}
 	for _, tt := range tests {
 		t.Run(tt.code, func(t *testing.T) {
@@ -73,7 +76,25 @@ func TestWriteJSONEncodeFail(t *testing.T) {
 		t.Fatalf("muốn status 500, được %d", rec.Code)
 	}
 	var got errorResponse
-	if err := json.Unmarshal(rec.Body.Bytes(), &got); err != nil || got.Code != codeInternal {
+	if err := json.Unmarshal(rec.Body.Bytes(), &got); err != nil || got.Code != codeInternal || got.Error != internalErrorMsg {
 		t.Fatalf("muốn body lỗi INTERNAL, được %s (err=%v)", rec.Body, err)
+	}
+}
+
+// TestWriteInternalError: chi tiết lỗi KHÔNG được lọt ra body, client chỉ thấy "internal error".
+func TestWriteInternalError(t *testing.T) {
+	rec := httptest.NewRecorder()
+	req := httptest.NewRequest(http.MethodGet, "/orders", nil)
+	writeInternalError(rec, req, errors.New("pq: password authentication failed"))
+
+	if rec.Code != http.StatusInternalServerError {
+		t.Fatalf("muốn status 500, được %d", rec.Code)
+	}
+	if strings.Contains(rec.Body.String(), "password") {
+		t.Fatalf("lộ chi tiết lỗi ra client: %s", rec.Body)
+	}
+	var got errorResponse
+	if err := json.Unmarshal(rec.Body.Bytes(), &got); err != nil || got.Error != internalErrorMsg || got.Code != codeInternal {
+		t.Fatalf("body sai: %s", rec.Body)
 	}
 }
