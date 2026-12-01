@@ -108,7 +108,7 @@ Thiết kế chung cho Stage 1 (lead quyết, worker làm theo):
 - Phân trang: `?limit=&offset=`, limit mặc định 20, tối đa 100.
 - Chưa có tầng `service`: logic còn ít, thêm ở Stage 2 khi có transaction. Validate viết tay, không dùng thư viện validator.
 
-## T-101 | Stage 1 | assignee: worker-backend | status: todo
+## T-101 | Stage 1 | assignee: worker-backend | status: review
 **Goal**
 Package `internal/repository`: struct `Order`, `OrderItem`, các hằng số status, hàm `CanTransition(from, to)`, lỗi `ErrNotFound`, interface `OrderRepository` (Create, GetByID, List(limit, offset), UpdateStatus), và bản cài đặt in-memory (map + `sync.RWMutex`).
 Giải thích trong chú thích: vì sao cần interface (Stage 2 thay bằng Postgres mà handler không đổi), vì sao cần mutex (nhiều request chạy song song → data race).
@@ -118,7 +118,22 @@ Giải thích trong chú thích: vì sao cần interface (Stage 2 thay bằng Po
 **Done khi**
 - Test bao: tạo rồi lấy lại, lấy id không tồn tại → `ErrNotFound`, List phân trang đúng, UpdateStatus đúng/sai luật chuyển.
 - `go test -race ./internal/repository/` xanh.
-**Review note**: (lead ghi)
+**Review note** (worker-backend):
+Luồng chạy:
+1. `order.go`: kiểu `Status` + 4 hằng số, bảng `transitions` (from → danh sách to), `CanTransition` tra bảng; `Status.Valid()` để handler phân biệt 400 (trạng thái lạ) với 409 (sai luật).
+2. `OrderRepository` có `context.Context` ở mọi hàm (Postgres ở Stage 2 cần ctx để hủy query) → đổi sang Postgres không phải sửa chữ ký hàm.
+3. `Create`: `Lock` → `lastID++` → gán ID, `CreatedAt`, `UpdatedAt` (UTC) → lưu bản sao. Repo KHÔNG tính `Total`, KHÔNG đặt `Status` (handler làm ở T-103).
+4. `GetByID`: `RLock` → tra map → không có thì `ErrNotFound`.
+5. `List`: `RLock` → duyệt ID từ `offset+1` tới tối đa `limit` đơn, thứ tự ID tăng dần; luôn trả `[]` chứ không phải `nil` (để JSON ra `[]`, không ra `null`).
+6. `UpdateStatus`: đọc + kiểm tra luật + ghi trong CÙNG một `Lock`; sai luật → lỗi bọc `ErrInvalidTransition` (dùng `errors.Is`).
+7. Thêm ngoài mô tả task: `ErrInvalidTransition` (cần cho test "sai luật chuyển" và để handler trả 409), `Status.Valid()`, json tag trên struct (T-103 không được sửa repository nên phải có sẵn).
+Đã kiểm tra: `go vet ./...` sạch, `gofmt -l .` sạch, `go test -race ./...` xanh (8 test, gồm test 16 cặp trạng thái và test 50 goroutine song song).
+Cần lead quyết: List sắp ID tăng dần (cũ trước). Muốn mới nhất trước thì báo, Stage 2 SQL phải khớp.
+
+3 chỗ dễ sai nhất:
+1. Trả/lưu thẳng `Order` có slice `Items`: slice dùng chung mảng bên dưới → caller sửa là repo đổi theo, không qua mutex → data race. Đã sao chép bằng `cloneOrder` (có test `TestCreateCopiesItems`).
+2. Tách đọc và ghi của `UpdateStatus` ra hai lần khóa → hai request song song cùng thấy `pending` và cùng ghi đè. Phải giữ một `Lock` cho cả ba bước.
+3. `List` dựa vào việc ID liền nhau (repo không có Delete). Nếu sau này thêm Delete phải đổi sang gom key rồi sort, không được duyệt map (map của Go không có thứ tự, mỗi lần duyệt ra một kiểu).
 
 ## T-102 | Stage 1 | assignee: worker-backend | status: todo
 **Goal**
