@@ -93,6 +93,7 @@ func TestOrderAPI(t *testing.T) {
 		{name: "user_id âm", method: "POST", path: "/orders", body: `{"user_id":-5,"items":[{"product_id":1,"quantity":1,"price":1}]}`, wantCode: 400, wantErr: codeValidation},
 		{name: "items rỗng", method: "POST", path: "/orders", body: `{"user_id":1,"items":[]}`, wantCode: 400, wantErr: codeValidation},
 		{name: "thiếu items", method: "POST", path: "/orders", body: `{"user_id":1}`, wantCode: 400, wantErr: codeValidation},
+		{name: "product_id = 0", method: "POST", path: "/orders", body: `{"user_id":1,"items":[{"product_id":0,"quantity":1,"price":1}]}`, wantCode: 400, wantErr: codeValidation},
 		{name: "quantity = 0", method: "POST", path: "/orders", body: `{"user_id":1,"items":[{"product_id":1,"quantity":0,"price":1}]}`, wantCode: 400, wantErr: codeValidation},
 		{name: "price âm", method: "POST", path: "/orders", body: `{"user_id":1,"items":[{"product_id":1,"quantity":1,"price":-1}]}`, wantCode: 400, wantErr: codeValidation},
 		{name: "total tràn int64", method: "POST", path: "/orders", body: `{"user_id":1,"items":[{"product_id":1,"quantity":2,"price":9000000000000000000}]}`, wantCode: 400, wantErr: codeValidation},
@@ -112,9 +113,9 @@ func TestOrderAPI(t *testing.T) {
 		{name: "GET lỗi nội bộ", repo: failingRepo{}, method: "GET", path: "/orders/1", wantCode: 500, wantErr: codeInternal},
 
 		// ---- GET /orders ----
-		{name: "list mặc định", method: "GET", path: "/orders", wantCode: 200, check: wantList(20, 0, 1, 2)},
-		{name: "list phân trang", method: "GET", path: "/orders?limit=1&offset=1", wantCode: 200, check: wantList(1, 1, 2)},
-		{name: "list limit=100 (biên trên)", method: "GET", path: "/orders?limit=100", wantCode: 200, check: wantList(100, 0, 1, 2)},
+		{name: "list mặc định", method: "GET", path: "/orders", wantCode: 200, check: wantList(20, 0, 2, 1)},
+		{name: "list phân trang", method: "GET", path: "/orders?limit=1&offset=1", wantCode: 200, check: wantList(1, 1, 1)},
+		{name: "list limit=100 (biên trên)", method: "GET", path: "/orders?limit=100", wantCode: 200, check: wantList(100, 0, 2, 1)},
 		{name: "list offset vượt quá → []", method: "GET", path: "/orders?offset=50", wantCode: 200, check: wantList(20, 50)},
 		{name: "list repo rỗng → []", repo: repository.NewMemoryRepository(), method: "GET", path: "/orders", wantCode: 200, check: wantList(20, 0)},
 		{name: "list repo trả nil → []", repo: nilListRepo{}, method: "GET", path: "/orders", wantCode: 200, check: wantList(20, 0)},
@@ -210,7 +211,8 @@ func decodeOrder(t *testing.T, b []byte) repository.Order {
 	return o
 }
 
-// wantList trả hàm kiểm tra body list: đúng limit, offset, đúng danh sách id theo thứ tự,
+// wantList trả hàm kiểm tra body list: đúng limit, offset, đúng danh sách id theo thứ tự
+// (mới nhất trước: seededRepo có id 1, 2 → mặc định ra [2, 1]),
 // và "data" phải là mảng JSON (kể cả khi rỗng phải là [], không được là null).
 func wantList(limit, offset int, ids ...int64) func(*testing.T, []byte) {
 	return func(t *testing.T, b []byte) {

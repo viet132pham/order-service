@@ -169,15 +169,15 @@ Luồng chạy:
 3. `Create`: `Lock` → `lastID++` → gán ID, `CreatedAt`, `UpdatedAt` → lưu bản sao. Repo KHÔNG tính `Total`, KHÔNG đặt `Status` (handler làm).
 4. Thời gian lấy qua `now()`: UTC (JSON ra `...Z`, RFC 3339) và cắt tới micro giây (bằng độ chính xác của Postgres, để format không đổi ở Stage 2).
 5. `GetByID`: `RLock` → tra map → không có thì `ErrNotFound`.
-6. `List`: `RLock` → duyệt ID từ `offset+1`, tối đa `limit` đơn, ID tăng dần (khớp bảng CHỐT); luôn trả `[]`, không trả `nil`.
+6. `List` (sửa theo review vòng 2): `RLock` → duyệt lùi từ ID `lastID - offset` về 1, tối đa `limit` đơn → **mới nhất trước** (tương đương `created_at DESC, id DESC`, vì ID cấp tăng dần trong cùng Lock với `CreatedAt`); offset ≥ số đơn thì vòng lặp không chạy → `[]`; luôn trả `[]`, không trả `nil`.
 7. `UpdateStatus`: đọc + kiểm tra luật + ghi trong CÙNG một `Lock`; sai luật (kể cả chuyển sang chính nó) → lỗi bọc `ErrInvalidTransition`, câu lỗi dạng `paid to paid` (không dùng `->` vì JSON mã hóa `>` thành `\u003e`).
 8. Thêm ngoài mô tả task: `ErrInvalidTransition`, `Status.Valid()`, json tag (T-103 không được sửa repository).
-Đã kiểm tra: `go vet ./...`, `gofmt -l .` sạch; `go test -race ./...` xanh (8 test, gồm 16 cặp trạng thái và 50 goroutine song song).
+Đã kiểm tra: `go vet ./...`, `gofmt -l .` sạch; `go test -race ./...` xanh (8 test, gồm 16 cặp trạng thái và 50 goroutine song song). `TestListPagination` (5 đơn) mong đợi: trang đầu `{5,4}`, trang giữa `{3,2}`, trang cuối `{1}`, limit 100 `{5,4,3,2,1}`, offset âm `{5}`.
 
 3 chỗ dễ sai nhất:
 1. Lưu/trả thẳng `Order` có slice `Items`: slice dùng chung mảng bên dưới → caller sửa là repo đổi theo, không qua mutex → data race. Đã sao chép bằng `cloneOrder` (test `TestCreateCopiesItems`).
 2. Tách đọc và ghi của `UpdateStatus` ra hai lần khóa → hai request song song cùng thấy `pending` rồi cùng ghi. Phải giữ một `Lock` cho cả ba bước.
-3. `List` dựa vào việc ID liền nhau (không có Delete). Thêm Delete thì phải gom key rồi sort; không duyệt map (map Go không có thứ tự).
+3. `List` dựa vào việc ID liền nhau (không có Delete): đơn thứ offset+1 tính từ mới nhất có ID = `lastID - offset`. Thêm Delete thì phải gom key rồi sort giảm dần; không duyệt map (map Go không có thứ tự). Stage 2 SQL phải `ORDER BY created_at DESC, id DESC`, thiếu `id DESC` thì hai đơn trùng giờ có thể lặp/sót giữa các trang.
 
 ## T-102 | Stage 1 | assignee: worker-backend | status: review
 **Goal**
@@ -218,14 +218,15 @@ Handler cho 4 endpoint, nhận `repository.OrderRepository` qua struct (dependen
 **Review note** (worker-backend):
 Luồng chạy:
 1. `NewOrderHandler(repo)` nhận `OrderRepository` từ ngoài (dependency injection); `Routes()` tạo chi router, gán `NotFound` (404 `NOT_FOUND`) và `MethodNotAllowed` (405 `METHOD_NOT_ALLOWED`) trả JSON, rồi đăng ký 4 route với đường dẫn đầy đủ `/orders...`.
-2. `POST /orders`: `decodeJSON` (giới hạn 1MB bằng `MaxBytesReader`, `DisallowUnknownFields`, chặn dữ liệu thừa sau object) → `validateCreate` (user_id > 0, ≥ 1 item, quantity > 0, price ≥ 0, chống tràn int64) → tính total → `repo.Create` với status `pending` → 201 + object order.
+2. `POST /orders`: `decodeJSON` (giới hạn 1MB bằng `MaxBytesReader`, `DisallowUnknownFields`, chặn dữ liệu thừa sau object) → `validateCreate` (user_id > 0, ≥ 1 item, product_id > 0, quantity > 0, price ≥ 0, chống tràn int64) → tính total → `repo.Create` với status `pending` → 201 + object order.
 3. `GET /orders/{id}`: `parseID` chỉ nhận số nguyên dương (sai → 400) → `repo.GetByID` → `ErrNotFound` → 404, khác → 200.
-4. `GET /orders`: `limit` mặc định 20, phải 1..100; `offset` mặc định 0, phải ≥ 0; sai → 400. Trả `{"data","limit","offset"}`; `data` nil thì đổi thành `[]`.
+4. `GET /orders`: `limit` mặc định 20, phải 1..100; `offset` mặc định 0, phải ≥ 0; sai → 400. Trả `{"data","limit","offset"}` mới nhất trước (thứ tự do repository lo); `data` nil thì đổi thành `[]`.
 5. `PATCH /orders/{id}/status`: kiểm tra id → body → `Status.Valid()` (400) → `repo.UpdateStatus`: `ErrNotFound` → 404, `ErrInvalidTransition` → 409, khác → 500.
 6. Mọi lỗi không lường trước đi qua `writeInternalError` → 500 `"internal error"`, chi tiết vào log.
 7. Thêm `go.mod`/`go.sum` (chi v5.5.0) trong task này vì handler cần chi để biên dịch; `go.mod` thuộc vùng của worker-backend.
-Đã kiểm tra: `go vet ./...`, `gofmt -l .` sạch; `go test -race ./...` xanh. `TestOrderAPI` table-driven 47 case bao mọi dòng của bảng CHỐT, mỗi case kiểm tra status, `Content-Type`, body lỗi đúng 2 field; 500 dùng repo giả luôn lỗi và kiểm tra không lộ chi tiết. Đã thử: tăng giới hạn body lên 2MB thì case "body > 1MB" fail → test có tác dụng thật.
-Ngoài bảng: không kiểm tra `product_id > 0` (bảng không yêu cầu). Cần thì lead thêm vào bảng.
+Đã kiểm tra: `go vet ./...`, `gofmt -l .` sạch; `go test -race ./...` xanh. `TestOrderAPI` table-driven 48 case bao mọi dòng của bảng CHỐT, mỗi case kiểm tra status, `Content-Type`, body lỗi đúng 2 field; 500 dùng repo giả luôn lỗi và kiểm tra không lộ chi tiết. Đã thử: tăng giới hạn body lên 2MB thì case "body > 1MB" fail → test có tác dụng thật.
+Sửa theo review vòng 2: thêm `product_id <= 0` → 400 (+ case test); 3 case list đổi sang mới nhất trước (seed id 1, 2: mặc định `[2,1]`, `limit=1&offset=1` → `[1]`, `limit=100` → `[2,1]`). Câu lỗi bỏ dấu `>` (`must be positive`, `must not be negative`) vì JSON mã hóa `>` thành `\u003e`.
+Đã chạy thật: `PORT=18080 make run` + `BASE_URL=http://localhost:18080 make smoke` → 6/6 OK, `SMOKE TEST PASS`; thêm 2 đơn rồi list ra `[3,2,1]`, `offset=1&limit=2` ra `[2,1]`.
 
 3 chỗ dễ sai nhất:
 1. `json.Decoder.Decode` chỉ đọc object đầu: `{...}{...}` vẫn qua nếu không Decode thêm lần nữa và đòi `io.EOF`.

@@ -97,21 +97,27 @@ func decodeJSON(w http.ResponseWriter, r *http.Request, dst any) error {
 }
 
 // validateCreate kiểm tra body POST /orders và trả về total (VND).
+// Luật: user_id > 0, có ít nhất 1 item, mỗi item có product_id > 0, quantity > 0, price >= 0.
 // Trả lỗi có câu mô tả để đưa thẳng cho client (đây là lỗi do client, không phải lỗi nội bộ).
+// Câu lỗi viết bằng chữ ("positive", "not be negative") thay vì ">", vì json.Marshal
+// mã hóa ">" thành "\u003e", đọc bằng curl rất khó hiểu.
 func validateCreate(req createOrderRequest) (int64, error) {
 	if req.UserID <= 0 {
-		return 0, errors.New("user_id must be > 0")
+		return 0, errors.New("user_id must be positive")
 	}
 	if len(req.Items) == 0 {
 		return 0, errors.New("items must have at least 1 item")
 	}
 	var total int64
 	for i, it := range req.Items {
+		if it.ProductID <= 0 {
+			return 0, errors.New("items[" + strconv.Itoa(i) + "].product_id must be positive")
+		}
 		if it.Quantity <= 0 {
-			return 0, errors.New("items[" + strconv.Itoa(i) + "].quantity must be > 0")
+			return 0, errors.New("items[" + strconv.Itoa(i) + "].quantity must be positive")
 		}
 		if it.Price < 0 {
-			return 0, errors.New("items[" + strconv.Itoa(i) + "].price must be >= 0")
+			return 0, errors.New("items[" + strconv.Itoa(i) + "].price must not be negative")
 		}
 		// Chống tràn số int64: price*quantity cộng dồn vượt ~9.2e18 thì quay vòng thành
 		// số âm. Kiểm tra quantity <= (Max - total) / price TRƯỚC khi nhân.
@@ -189,7 +195,8 @@ func parseIntParam(r *http.Request, name string, def, min, max int) (int, bool) 
 	return n, true
 }
 
-// list xử lý GET /orders?limit=&offset=: 200 + {data, limit, offset}.
+// list xử lý GET /orders?limit=&offset=: 200 + {data, limit, offset}, mới nhất trước
+// (created_at DESC, id DESC). Thứ tự do repository đảm bảo, handler không sắp lại.
 func (h *OrderHandler) list(w http.ResponseWriter, r *http.Request) {
 	limit, ok := parseIntParam(r, "limit", defaultLimit, 1, maxLimit)
 	if !ok {
@@ -198,7 +205,7 @@ func (h *OrderHandler) list(w http.ResponseWriter, r *http.Request) {
 	}
 	offset, ok := parseIntParam(r, "offset", 0, 0, math.MaxInt)
 	if !ok {
-		writeError(w, http.StatusBadRequest, codeValidation, "offset must be an integer >= 0")
+		writeError(w, http.StatusBadRequest, codeValidation, "offset must be a non-negative integer")
 		return
 	}
 
