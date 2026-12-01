@@ -834,6 +834,113 @@ Package `internal/config` (mục "Cấu hình") có test bằng `t.Setenv`. `cmd
 
 ---
 
+# Stage 4 — Redis: cache và rate limit
+
+Thiết kế chung cho Stage 4 (lead quyết, worker làm theo):
+
+**Thư viện mới**: `github.com/redis/go-redis/v9` (CLAUDE.md có ghi go-redis). Chạy `go get` với `GOTOOLCHAIN=local` và chọn bản hỗ trợ Go 1.24. KHÔNG dùng miniredis hay testcontainers: test chạy với Redis thật trong docker-compose.
+
+**Hạ tầng**
+- Service `redis` trong docker-compose: image `redis:7-alpine`, cổng chỉ bind `127.0.0.1:${REDIS_PORT:-6379}`, healthcheck `redis-cli ping`.
+- Tắt lưu xuống đĩa: `--save "" --appendonly no`. Đây là cache, mất khi khởi động lại cũng không sao. Không cần volume.
+- Biến môi trường:
+  - `REDIS_URL` (bắt buộc cho api), dev là `redis://localhost:6379/0`.
+  - `TEST_REDIS_URL` (test tích hợp), dev là `redis://localhost:6379/1`. Không có thì test Redis `t.Skip`.
+  - Dev và test dùng hai DB số khác nhau của Redis.
+
+**Cache-aside cho `GET /orders/{id}`** (cache-aside: app tự đọc cache trước; không có thì đọc DB rồi ghi vào cache)
+- Package `internal/cache`, kiểu `CachedOrderRepository` BỌC một `repository.OrderRepository` và cài lại đúng interface đó (decorator). Handler không biết có cache.
+- Key: `<prefix>order:<id>`. Prefix truyền vào constructor (production `order-service:`; test dùng prefix ngẫu nhiên để không đụng nhau và không cần xóa cả DB).
+- Value: JSON của `repository.Order`. TTL 60s.
+- `GetByID(userID, id)`:
+  1. Đọc cache.
+  2. Có (hit) → nếu `order.UserID != userID` thì trả `ErrNotFound` (giữ đúng phân quyền Stage 3), ngược lại trả đơn.
+  3. Không có (miss) → gọi repo bên trong → thành công thì ghi cache.
+  - KHÔNG cache kết quả `ErrNotFound`.
+- `UpdateStatus`: gọi repo bên trong; thành công thì XÓA key (`DEL`). Không ghi giá trị mới vào cache.
+- `Create`, `List`: đi thẳng xuống repo bên trong, không cache (list đổi liên tục, cache dễ cũ).
+- Redis lỗi (tắt, timeout): KHÔNG làm hỏng API. Đọc lỗi → log warn rồi đọc DB. Ghi/xóa lỗi → log, vẫn trả kết quả thành công. TTL 60s giới hạn thời gian dữ liệu có thể cũ.
+- Chú thích PHẢI giải thích:
+  - Vì sao xóa key chứ không ghi đè: hai request cập nhật song song có thể ghi đè giá trị cũ lên giá trị mới.
+  - Race còn lại của cache-aside: request A đọc DB ra giá trị cũ → B cập nhật DB và xóa key → A ghi giá trị cũ vào cache. TTL là giới hạn trên của khoảng cũ này.
+
+**Rate limit `POST /auth/login`**
+- Package `internal/ratelimit`, `Limiter` dùng Redis, kiểu fixed window (đếm số request trong từng khung 60s cố định):
+  - key `<prefix>ratelimit:login:<ip>:<số thứ tự cửa sổ>`, với số thứ tự = unix time / 60.
+  - `INCR`, rồi `EXPIRE` 60s, gửi chung trong MỘT pipeline (`TxPipelined`).
+  - Hàm `Allow(ctx, key string) (allowed bool, retryAfter time.Duration, err error)`.
+- Giới hạn 10 lần/phút/IP, tính MỌI lần gọi login (đúng hay sai đều tính).
+- Vượt → 429, code `RATE_LIMITED`, header `Retry-After` = số giây còn lại của cửa sổ (≥ 1).
+- IP lấy từ `r.RemoteAddr` (dùng `net.SplitHostPort`). KHÔNG tin `X-Forwarded-For`: client tự đặt header này được, nên mỗi request giả một IP là vượt giới hạn. Ở Stage 8, khi đứng sau reverse proxy tin cậy, mới xử lý.
+- Redis lỗi → cho qua (fail-open), log error. Chọn ưu tiên đăng nhập được hơn là chặn tất cả khi Redis sập. Ghi rõ đánh đổi này trong chú thích.
+- Middleware trong `internal/handler` (để dùng `writeError`). Handler phụ thuộc một interface nhỏ khai báo NGAY trong package handler (`type loginLimiter interface { Allow(...) }`), để test handler dùng được bản giả mà không cần Redis.
+- Fixed window cho phép tối đa 2× giới hạn quanh ranh giới hai cửa sổ (10 request cuối phút này + 10 đầu phút sau). Đánh dấu `ponytail:` kèm hướng nâng cấp (sliding window).
+
+**Cấu hình và main**
+- `config.Load` thêm `REDIS_URL` (bắt buộc), parse bằng `redis.ParseURL`.
+- main.go: tạo client, `Ping` với timeout 5s (lỗi → exit 1), bọc repo bằng `CachedOrderRepository`, tạo limiter.
+- Thứ tự đóng khi shutdown: HTTP server → Redis → Postgres.
+- KHÔNG log `REDIS_URL` (có thể chứa mật khẩu).
+
+**Phân vùng file Stage 4**
+- worker-backend: `internal/`, `cmd/`, `go.mod`, `go.sum`
+- worker-devops: `docker-compose.yml`, `.env.example`, `Makefile`, `scripts/`, `README.md`
+
+## T-401 | Stage 4 | assignee: worker-backend | status: todo
+**Goal**
+`internal/cache`: `CachedOrderRepository` theo mục "Cache-aside".
+Test với Redis thật (`TEST_REDIS_URL`, không có thì Skip), repo bên trong là `MemoryRepository`. Các case:
+- Lần GET thứ hai lấy từ cache: repo bên trong được bọc thêm một bộ đếm số lần gọi.
+- User khác đọc đơn đang có trong cache → `ErrNotFound`.
+- `UpdateStatus` xóa key, GET sau đó ra trạng thái mới.
+- `ErrNotFound` không bị cache.
+- Redis tắt: client trỏ tới cổng không có ai nghe → API vẫn trả đúng dữ liệu từ repo bên trong.
+- Key có TTL > 0 và ≤ 60s.
+**File được sửa**: `internal/cache/**`, `go.mod`, `go.sum`
+**File KHÔNG được sửa**: `internal/repository/**`, `internal/handler/**`, `cmd/**`
+**Done khi**: `go test -race ./...` xanh (không có Redis thì Skip); `make test-integration` xanh và test cache không SKIP.
+**Review note**: (worker ghi)
+
+## T-402 | Stage 4 | assignee: worker-backend | status: todo
+**Goal**
+Rate limit + nối Redis vào api. Gộp làm MỘT task để commit nào cũng build được (bài học Stage 3: đổi chữ ký `NewRouter` thì `main.go` phải đổi cùng commit).
+- `internal/ratelimit` theo mục "Rate limit", có test với Redis thật:
+  - 10 lần đầu được phép, lần 11 bị chặn và có `retryAfter`.
+  - IP khác không bị ảnh hưởng.
+  - Key có TTL.
+  - Redis tắt → trả lỗi.
+- Middleware cho `POST /auth/login` trong `internal/handler`, thêm hằng `RATE_LIMITED`. Test handler dùng limiter giả:
+  - Vượt giới hạn → 429 + `Retry-After` + body `{error, code}`.
+  - Limiter trả lỗi → vẫn cho login (fail-open).
+- `internal/config` thêm `REDIS_URL`; `cmd/api/main.go` nối Redis theo mục "Cấu hình và main" (bọc repo bằng `CachedOrderRepository`, tạo limiter, thứ tự đóng).
+**File được sửa**: `internal/ratelimit/**`, `internal/handler/**`, `internal/config/**`, `cmd/api/main.go`, `go.mod`, `go.sum`
+**File KHÔNG được sửa**: `internal/repository/**`, `internal/cache/**` (của T-401), `Makefile`, `docker-compose.yml`
+**Phụ thuộc**: T-401; chạy thật cần Redis. Trước khi T-403 merge, dùng container tạm `docker run --rm` (xem prompt).
+**Done khi**
+- `go test -race ./...` xanh; `make test-integration` (truyền thêm `TEST_REDIS_URL`) xanh, test cache và ratelimit không SKIP.
+- Thiếu `REDIS_URL` → exit 1; Redis không trả lời → exit 1 sau ≤ 5s.
+- Login sai 11 lần liên tiếp → lần thứ 11 trả 429 kèm `Retry-After`.
+- `redis-cli` thấy key `order-service:order:<id>` sau khi GET, mất sau khi PATCH.
+**Review note**: (worker ghi)
+
+## T-403 | Stage 4 | assignee: worker-devops | status: todo
+**Goal**
+- docker-compose: thêm service `redis` theo mục "Hạ tầng".
+- `.env.example`: thêm `REDIS_PORT`, `REDIS_URL`, `TEST_REDIS_URL`.
+- Makefile:
+  - `REDIS_URL ?=` và export.
+  - `test-integration` truyền thêm `TEST_REDIS_URL` (vẫn KHÔNG export biến này ra ngoài).
+  - target `redis-cli` (mở redis-cli trong container).
+  - `db-up` đợi cả hai service healthy.
+- `scripts/smoke.sh`: thêm bước "GET đơn sau khi PATCH sang paid → status `paid`" (kiểm tra cache được xóa đúng). KHÔNG thêm bước làm cạn rate limit: chạy smoke 2 lần trong một phút sẽ tự chặn chính nó.
+- README: thêm Redis vào yêu cầu/cách chạy; mục "Quyết định thiết kế" thêm cache-aside (xóa key khi cập nhật, TTL 60s) và rate limit (fixed window, không tin `X-Forwarded-For`).
+**File được sửa**: `docker-compose.yml`, `.env.example`, `Makefile`, `scripts/smoke.sh`, `README.md`
+**File KHÔNG được sửa**: `internal/**`, `cmd/**`, `go.mod`
+**Done khi**: `docker compose up -d --wait` thấy postgres + redis healthy; `make redis-cli` chạy được; sau khi backend merge thì `make smoke` PASS 2 lần liên tiếp.
+**Review note**: (worker ghi)
+
+---
+
 # Lead review
 
 ## Review T-001 (worker-backend, commit 9c498b6) — APPROVE
