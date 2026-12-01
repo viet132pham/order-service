@@ -706,7 +706,7 @@ Tạo migration `000002_create_users` (bảng `users`, FK `NOT VALID`) theo mụ
   2. File down DROP `users` trước khi bỏ FK → lỗi "other objects depend on it" (hoặc dùng CASCADE thì âm thầm xóa luôn FK, che lỗi).
   3. Lọc user ở `GetOrder` mà quên ở `GetOrderStatusForUpdate`/`UpdateOrderStatus` → user B vẫn PATCH được đơn của A. Ở đây cả 4 câu đọc/ghi đơn đều có `user_id`.
 
-## T-302 | Stage 3 | assignee: worker-backend | status: todo
+## T-302 | Stage 3 | assignee: worker-backend | status: review
 **Goal**
 Package `internal/auth`, chỉ chứa logic, không có HTTP:
 - `HashPassword`, `CheckPassword` (bcrypt, `bcrypt.DefaultCost`).
@@ -715,7 +715,14 @@ Package `internal/auth`, chỉ chứa logic, không có HTTP:
 **File được sửa**: `internal/auth/**`, `go.mod`, `go.sum`
 **File KHÔNG được sửa**: `internal/handler/**`, `internal/repository/**`, `cmd/**`
 **Done khi**: `go test -race ./internal/auth/` xanh, bao đủ các case trên.
-**Review note**: (worker ghi)
+**Review note**:
+- Thư viện: `github.com/golang-jwt/jwt/v5 v5.4.0` (go 1.21), `golang.org/x/crypto v0.48.0` (bản mới nhất còn `go 1.24`; v0.49+ đòi go 1.25). `go get` tự nâng `x/sync` 0.17→0.19, `x/text` 0.29→0.34 (vẫn go 1.24). pgx giữ v5.8.0, dòng `go 1.24.0` không đổi.
+- Luồng: `HashPassword`/`CheckPassword` bọc bcrypt (`DefaultCost`). `Issue` ký `RegisteredClaims{sub, iat, exp=iat+15m}` bằng HS256, trả `TokenTTL`. `Parse` dùng `jwt.ParseWithClaims` + `WithValidMethods(["HS256"])` + `WithExpirationRequired()`, rồi `sub` → `ParseInt` > 0. Mọi lỗi bọc `ErrInvalidToken` (thêm ngoài spec, để handler chỉ cần `errors.Is` → 401).
+- Đã kiểm tra: `go test -race -count=1 -v ./internal/auth/` PASS: token đúng (sub="42", exp-iat=15m); bị từ chối: sai chữ ký, hết hạn, KHÔNG có exp, `alg: none`, HS512 cùng secret, sub chữ/rỗng/0/âm, chuỗi rác, rỗng; mật khẩu 73 byte bị từ chối; hai lần hash khác nhau. Thử xóa tạm 2 option parser → case "không có exp" và "HS512 cùng secret" FAIL đúng như mong đợi (đã khôi phục). `gofmt`, `go vet` sạch.
+- 3 chỗ dễ sai nhất:
+  1. Quên `WithValidMethods` → token HS512 (hoặc RS256 với public key làm secret) vẫn qua.
+  2. Quên `WithExpirationRequired` → token không có `exp` sống vĩnh viễn (thư viện chỉ kiểm exp NẾU có).
+  3. `sub` phải là CHUỖI (`"42"`), không phải số; parse không kiểm `> 0` thì token `sub="0"` có thể trùng giá trị mặc định "chưa đăng nhập".
 
 ## T-303 | Stage 3 | assignee: worker-backend | status: todo
 **Goal**
