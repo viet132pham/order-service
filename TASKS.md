@@ -302,3 +302,16 @@ Luồng chạy:
 
 ## Ghi chú quy trình (vòng 2)
 - Worker PHẢI `git merge main` trước mỗi lượt làm, kể cả lượt sửa theo review. Lần này bỏ bước đó nên làm theo spec cũ.
+
+## Review vòng 3: T-101 (706a993), T-103 (840ed2e) — APPROVE, STAGE 1 MERGE ĐƯỢC
+
+Kiểm tra trên bản gộp `main` + `worker-backend`: merge không xung đột; `gofmt -l .` sạch; `go vet ./...` sạch; `go test -race ./...` xanh; chạy server thật + `make smoke` PASS 6/6.
+
+- **Thứ tự list mới nhất trước**: ĐẠT. Chạy thật: 3 đơn → `[3,2,1]`; `limit=2&offset=2` → `[1]`. Test repo (`{5,4}`, `{3,2}`, `{1}`...) và test handler (`[2,1]`) đã đổi theo. Chú thích ở `order.go` và `memory.go` đã ghi `created_at DESC, id DESC`. Offset cực lớn (`MaxInt64`) → `[]`, không tràn số vì `lastID - offset` không nhỏ hơn `-MaxInt64`.
+- **product_id <= 0**: ĐẠT. `product_id: 0` → 400 `VALIDATION_ERROR`, có case test.
+- **Đổi ">" trong câu lỗi thành chữ** ("positive", "must not be negative", "non-negative integer"): CHẤP NHẬN. Lý do đúng: `json.Marshal` mặc định mã hóa `<`, `>`, `&` thành `<`, `>`, `&` (chống chèn HTML), nên câu lỗi đọc bằng curl khó hiểu. `code` không đổi nên client không bị ảnh hưởng.
+- Nhánh chưa có commit 4bb7ad3 (review vòng 2 trên main), nhưng commit đó chỉ đổi TASKS.md, merge tự gộp được, không ảnh hưởng code.
+
+Trạng thái Stage 1: T-101, T-102, T-103, T-104, T-105 đều APPROVE. Sau khi Việt merge `worker-backend`, worker đổi status các task thành `done` ở lượt sau.
+
+Ghi chú cho Stage 2+ (chưa làm bây giờ): ID kiểu int64 vượt 2^53 thì JavaScript đọc sai (thấy ở `jq` làm tròn offset lớn). Với ID tự tăng thì không bao giờ tới mức đó; chỉ cần biết để trả lời phỏng vấn.
