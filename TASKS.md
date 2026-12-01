@@ -431,7 +431,7 @@ Luồng chạy:
 3. File down sai thứ tự (`orders` trước) → lỗi phụ thuộc; hoặc dùng `DROP ... CASCADE` để "chữa" → âm thầm xóa luôn thứ phụ thuộc khác. Một migration lỗi giữa chừng mà không nằm trong transaction sẽ để version ở trạng thái `dirty`, phải `migrate force N` sau khi sửa tay.
 
 
-## T-204 | Stage 2 | assignee: worker-backend | status: todo
+## T-204 | Stage 2 | assignee: worker-backend | status: review
 **Goal**
 Cấu hình sqlc và viết câu SQL:
 - `sqlc.yaml`: engine postgresql, schema = `migrations/`, queries = `queries/`, sinh Go ra `internal/db` (package `db`), `sql_package: pgx/v5`, `emit_json_tags: false` (struct sinh ra không trả thẳng ra API; repository tự chuyển sang `repository.Order`).
@@ -442,7 +442,24 @@ Cấu hình sqlc và viết câu SQL:
 **File KHÔNG được sửa**: `migrations/**` (của T-203), `internal/repository/**`, `internal/handler/**`, `cmd/**`, `Makefile`
 **Phụ thuộc**: T-203.
 **Done khi**: `sqlc generate` không lỗi và chạy lại không đổi file nào (`git status` sạch); `go build ./...` và `go vet ./...` sạch.
-**Review note**: (worker ghi)
+**Review note** (worker-backend):
+Luồng chạy:
+1. `sqlc generate` đọc `sqlc.yaml` → đọc schema từ `migrations/*.up.sql` (bỏ qua file down) → đọc các câu trong `queries/orders.sql`.
+2. Mỗi câu có dòng `-- name: Tên :one|:many|:exec` → sinh một hàm Go có tham số/kết quả đúng kiểu cột. Sai tên cột → lỗi ngay lúc generate.
+3. Kết quả trong `internal/db/`: `models.go` (struct `Order`, `OrderItem` theo bảng, không json tag), `orders.sql.go` (7 hàm), `db.go` (`Queries`, `New(DBTX)`, `WithTx(tx)`).
+4. `DBTX` là interface có `Exec/Query/QueryRow`: cả `pgxpool.Pool` lẫn `pgx.Tx` đều thỏa, nên cùng một bộ hàm chạy được trong hoặc ngoài transaction (`q.WithTx(tx)`).
+5. `timestamptz` được override sang `time.Time` (cột đều NOT NULL), thay vì `pgtype.Timestamptz`.
+6. `ListItemsByOrderIDs` nhận `[]int64`, gửi cả mảng trong MỘT câu `= ANY($1::bigint[])` (tránh N+1).
+Đã kiểm tra: `sqlc generate` không lỗi; generate lần 2 → `diff -r` không khác; `go build ./...`, `go vet ./...`, `gofmt -l .` sạch.
+Quyết định cần lead biết:
+- **pgx v5.8.0**, không dùng bản mới nhất: pgx v5.9.0 trở lên khai báo `go 1.25`, `go get` sẽ tự nâng `go.mod` lên 1.25 và tải toolchain mới, trái với môi trường Go 1.24 trong CLAUDE.md. Lệnh chạy với `GOTOOLCHAIN=local` để chặn việc tự nâng. Nâng Go thì nâng pgx theo.
+- **`LIMIT/OFFSET` ép `::bigint`**: không ép thì sqlc sinh `int32`; handler cho `offset` tới `MaxInt`, ép xuống int32 bị tràn thành số âm → Postgres lỗi → 500 thay vì `[]`.
+
+3 chỗ dễ sai nhất:
+1. Sửa tay file trong `internal/db/` → lần `sqlc generate` sau ghi đè mất. Phải sửa `queries/*.sql` hoặc `sqlc.yaml` rồi generate lại.
+2. Đổi migration mà quên generate lại → code Go lệch schema, chỉ lỗi lúc chạy. Sau mỗi migration mới phải `sqlc generate` và commit cả `internal/db/`.
+3. `GetOrderStatusForUpdate` gọi ngoài transaction (qua pool) → khóa `FOR UPDATE` nhả ngay khi câu lệnh xong, không bảo vệ gì. Phải gọi qua `q.WithTx(tx)`.
+
 
 ## T-205 | Stage 2 | assignee: worker-backend | status: todo
 **Goal**
