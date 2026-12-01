@@ -36,12 +36,20 @@ func testPool(t *testing.T) *pgxpool.Pool {
 }
 
 // truncate xóa sạch dữ liệu và đặt lại bộ đếm IDENTITY về 1 (RESTART IDENTITY), để test
-// kiểm tra ID dùng chung được với bản in-memory. CASCADE vì order_items có FK tới orders.
+// kiểm tra ID dùng chung được với bản in-memory. CASCADE vì order_items → orders → users có FK.
+// Sau đó tạo sẵn 2 user (id 1 = userA, id 2 = userB): có khóa ngoại orders.user_id → users,
+// thiếu user thì mọi INSERT đơn trong test đều lỗi FK.
+// Email "seed-..." không trùng các email dùng trong runUserRepositoryTests.
 func truncate(t *testing.T, pool *pgxpool.Pool) {
 	t.Helper()
-	_, err := pool.Exec(context.Background(), "TRUNCATE orders, order_items RESTART IDENTITY CASCADE")
+	_, err := pool.Exec(context.Background(), "TRUNCATE users, orders, order_items RESTART IDENTITY CASCADE")
 	if err != nil {
 		t.Fatalf("truncate: %v", err)
+	}
+	_, err = pool.Exec(context.Background(),
+		"INSERT INTO users (email, password_hash) VALUES ('seed-a@test.local', 'x'), ('seed-b@test.local', 'x')")
+	if err != nil {
+		t.Fatalf("seed users: %v", err)
 	}
 }
 
@@ -52,6 +60,26 @@ func TestPostgresRepository(t *testing.T) {
 		truncate(t, pool)
 		return NewPostgresRepository(pool)
 	})
+}
+
+// TestPostgresUserRepository chạy bộ test chung của UserRepository trên Postgres
+// (trùng email → ErrEmailTaken nhờ lỗi 23505 của ràng buộc UNIQUE).
+func TestPostgresUserRepository(t *testing.T) {
+	pool := testPool(t)
+	runUserRepositoryTests(t, func(t *testing.T) UserRepository {
+		truncate(t, pool)
+		return NewPostgresRepository(pool)
+	})
+}
+
+// TestPostgresForeignKey: tạo đơn cho user_id chưa đăng ký → lỗi (khóa ngoại chặn),
+// không phải âm thầm lưu đơn "mồ côi".
+func TestPostgresForeignKey(t *testing.T) {
+	pool := testPool(t)
+	truncate(t, pool)
+	if _, err := NewPostgresRepository(pool).Create(context.Background(), newOrder(999)); err == nil {
+		t.Fatal("muốn lỗi khóa ngoại khi user 999 không tồn tại, được nil")
+	}
 }
 
 // TestPostgresConcurrentUpdateStatus chứng minh SELECT ... FOR UPDATE có tác dụng.
@@ -71,7 +99,7 @@ func TestPostgresConcurrentUpdateStatus(t *testing.T) {
 	ctx := context.Background()
 
 	for round := 0; round < 20; round++ {
-		created, err := repo.Create(ctx, newOrder(1))
+		created, err := repo.Create(ctx, newOrder(userA))
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -84,7 +112,7 @@ func TestPostgresConcurrentUpdateStatus(t *testing.T) {
 			go func() {
 				defer wg.Done()
 				<-start
-				_, errs[i] = repo.UpdateStatus(ctx, created.ID, StatusPaid)
+				_, errs[i] = repo.UpdateStatus(ctx, userA, created.ID, StatusPaid)
 			}()
 		}
 		close(start)
@@ -104,7 +132,7 @@ func TestPostgresConcurrentUpdateStatus(t *testing.T) {
 		if ok != 1 || conflict != 1 {
 			t.Fatalf("lượt %d: muốn đúng 1 thành công + 1 ErrInvalidTransition, được %d thành công, %d xung đột", round, ok, conflict)
 		}
-		saved, _ := repo.GetByID(ctx, created.ID)
+		saved, _ := repo.GetByID(ctx, userA, created.ID)
 		if saved.Status != StatusPaid {
 			t.Fatalf("lượt %d: trạng thái cuối phải là paid, được %s", round, saved.Status)
 		}
@@ -120,7 +148,7 @@ func TestPostgresCreateRollback(t *testing.T) {
 	repo := NewPostgresRepository(pool)
 	ctx := context.Background()
 
-	bad := newOrder(1)
+	bad := newOrder(userA)
 	bad.Items = append(bad.Items, OrderItem{ProductID: 2, Quantity: 0, Price: 1})
 	if _, err := repo.Create(ctx, bad); err == nil {
 		t.Fatal("muốn lỗi CHECK quantity > 0, được nil")

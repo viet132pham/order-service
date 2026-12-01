@@ -8,7 +8,7 @@ import (
 	"time"
 )
 
-// MemoryRepository lưu đơn hàng trong RAM (map). Dùng cho Stage 1 và cho test.
+// MemoryRepository lưu đơn hàng và user trong RAM (map). Dùng cho Stage 1 và cho test.
 // Tắt chương trình là mất hết dữ liệu; Stage 2 thay bằng Postgres.
 //
 // Vì sao cần mutex: server Go xử lý mỗi request trong một goroutine riêng, nhiều
@@ -16,21 +16,29 @@ import (
 // có thể hỏng dữ liệu hoặc panic "concurrent map writes" (gọi là data race).
 // sync.RWMutex cho phép nhiều goroutine ĐỌC cùng lúc (RLock), nhưng khi GHI (Lock)
 // thì chỉ một goroutine được vào, các goroutine khác phải chờ.
+//
+// Bản này KHÔNG kiểm tra khóa ngoại (đơn của user_id chưa đăng ký vẫn lưu được), khác
+// Postgres. Đủ cho test handler; muốn kiểm FK thì xem test Postgres.
 type MemoryRepository struct {
-	mu     sync.RWMutex
-	orders map[int64]Order
-	lastID int64 // ID lớn nhất đã cấp; đơn mới nhận lastID+1
+	mu         sync.RWMutex
+	orders     map[int64]Order
+	lastID     int64           // ID đơn lớn nhất đã cấp; đơn mới nhận lastID+1
+	users      map[string]User // key = email (đã chuẩn hóa), giống ràng buộc UNIQUE của Postgres
+	lastUserID int64           // ID user lớn nhất đã cấp
 }
 
-// Kiểm tra lúc biên dịch: MemoryRepository phải cài đủ các hàm của OrderRepository.
+// Kiểm tra lúc biên dịch: MemoryRepository phải cài đủ các hàm của cả hai interface.
 // Thiếu hàm nào thì lỗi build ngay ở đây, thay vì lỗi ở nơi khác khó hiểu hơn.
-var _ OrderRepository = (*MemoryRepository)(nil)
+var (
+	_ OrderRepository = (*MemoryRepository)(nil)
+	_ UserRepository  = (*MemoryRepository)(nil)
+)
 
 // NewMemoryRepository tạo repository rỗng.
 // Phải tạo bằng hàm này: dùng MemoryRepository{} trực tiếp thì map là nil,
 // ghi vào map nil sẽ panic.
 func NewMemoryRepository() *MemoryRepository {
-	return &MemoryRepository{orders: make(map[int64]Order)}
+	return &MemoryRepository{orders: make(map[int64]Order), users: make(map[string]User)}
 }
 
 // now trả thời điểm hiện tại theo UTC, cắt tới micro giây.
@@ -66,39 +74,47 @@ func (r *MemoryRepository) Create(_ context.Context, o Order) (Order, error) {
 	return cloneOrder(o), nil
 }
 
-// GetByID lấy đơn theo id, không có thì trả ErrNotFound.
-func (r *MemoryRepository) GetByID(_ context.Context, id int64) (Order, error) {
+// GetByID lấy đơn theo id của userID. Không có, hoặc đơn của user khác → ErrNotFound.
+func (r *MemoryRepository) GetByID(_ context.Context, userID, id int64) (Order, error) {
 	r.mu.RLock()
 	defer r.mu.RUnlock()
 
 	o, ok := r.orders[id]
-	if !ok {
+	if !ok || o.UserID != userID {
 		return Order{}, ErrNotFound
 	}
 	return cloneOrder(o), nil
 }
 
-// List trả các đơn mới nhất trước (created_at DESC, id DESC), bỏ qua offset đơn đầu,
-// lấy tối đa limit đơn.
+// List trả các đơn CỦA userID, mới nhất trước (created_at DESC, id DESC), bỏ qua offset
+// đơn đầu (tính trong các đơn của user đó), lấy tối đa limit đơn.
 //
 // ID được cấp tăng dần trong cùng một Lock với CreatedAt, nên ID lớn hơn = tạo sau
-// (hoặc cùng lúc) → sắp theo ID giảm dần là đủ, đúng thứ tự created_at DESC, id DESC.
-// Map không có thứ tự, nên không duyệt map. Vì repo không có hàm xóa, ID luôn liền
-// nhau từ 1 đến lastID, nên đơn thứ offset+1 (tính từ mới nhất) có ID = lastID-offset
-// → duyệt lùi từ đó về 1, chỉ tốn đúng limit bước.
-// ponytail: dựa vào việc không có Delete; nếu thêm Delete thì phải gom key rồi sort.
-func (r *MemoryRepository) List(_ context.Context, limit, offset int) ([]Order, error) {
+// (hoặc cùng lúc) → duyệt ID giảm dần là đúng thứ tự created_at DESC, id DESC.
+// Map không có thứ tự, nên không duyệt map mà duyệt lùi từ lastID về 1 (repo không có
+// hàm xóa nên ID liền nhau). Đơn của user khác thì bỏ qua; đơn của user thì đếm offset
+// trước rồi mới lấy.
+// Lỗi hay gặp: trừ offset vào ID như bản cũ (lastID - offset) → sai, vì offset tính trên
+// đơn CỦA user, còn ID là của mọi user.
+// ponytail: quét O(tổng số đơn) mỗi lần gọi; đủ cho test. Cần nhanh thì thêm map
+// userID → []id. Dựa vào việc không có Delete; nếu thêm Delete thì phải bỏ qua ID trống.
+func (r *MemoryRepository) List(_ context.Context, userID int64, limit, offset int) ([]Order, error) {
 	r.mu.RLock()
 	defer r.mu.RUnlock()
 
-	if offset < 0 {
-		offset = 0
-	}
 	// Khởi tạo slice rỗng (không phải nil) để khi trả JSON ra là [] chứ không phải null.
 	result := []Order{}
-	// offset >= lastID thì id bắt đầu <= 0, vòng lặp không chạy → trả [].
-	for id := r.lastID - int64(offset); id >= 1 && len(result) < limit; id-- {
-		result = append(result, cloneOrder(r.orders[id]))
+	skipped := 0 // số đơn của user đã bỏ qua vì offset; offset âm thì coi như 0
+	for id := r.lastID; id >= 1 && len(result) < limit; id-- {
+		o := r.orders[id]
+		if o.UserID != userID {
+			continue
+		}
+		if skipped < offset {
+			skipped++
+			continue
+		}
+		result = append(result, cloneOrder(o))
 	}
 	return result, nil
 }
@@ -108,12 +124,13 @@ func (r *MemoryRepository) List(_ context.Context, limit, offset int) ([]Order, 
 // Đọc, kiểm tra và ghi nằm trong CÙNG một lần Lock. Nếu tách ra (RLock để đọc,
 // mở khóa, rồi Lock để ghi) thì hai request "paid" và "cancelled" có thể cùng
 // thấy đơn đang pending và cùng ghi đè nhau → sai luật.
-func (r *MemoryRepository) UpdateStatus(_ context.Context, id int64, to Status) (Order, error) {
+// Đơn của user khác trả ErrNotFound và KHÔNG bị đổi.
+func (r *MemoryRepository) UpdateStatus(_ context.Context, userID, id int64, to Status) (Order, error) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 
 	o, ok := r.orders[id]
-	if !ok {
+	if !ok || o.UserID != userID {
 		return Order{}, ErrNotFound
 	}
 	if !CanTransition(o.Status, to) {
@@ -125,4 +142,32 @@ func (r *MemoryRepository) UpdateStatus(_ context.Context, id int64, to Status) 
 	o.UpdatedAt = now()
 	r.orders[id] = o
 	return cloneOrder(o), nil
+}
+
+// CreateUser tạo user mới với ID tự tăng. Email đã có → ErrEmailTaken.
+// Kiểm tra trùng và ghi nằm trong CÙNG một Lock: hai request đăng ký cùng email chạy song
+// song thì chỉ một cái thành công (giống ràng buộc UNIQUE của Postgres).
+func (r *MemoryRepository) CreateUser(_ context.Context, email, passwordHash string) (User, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+
+	if _, ok := r.users[email]; ok {
+		return User{}, ErrEmailTaken
+	}
+	r.lastUserID++
+	u := User{ID: r.lastUserID, Email: email, PasswordHash: passwordHash, CreatedAt: now()}
+	r.users[email] = u
+	return u, nil
+}
+
+// GetUserByEmail tìm user theo email (so nguyên văn). Không có → ErrNotFound.
+func (r *MemoryRepository) GetUserByEmail(_ context.Context, email string) (User, error) {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+
+	u, ok := r.users[email]
+	if !ok {
+		return User{}, ErrNotFound
+	}
+	return u, nil
 }

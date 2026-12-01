@@ -10,6 +10,13 @@ func TestMemoryRepository(t *testing.T) {
 	})
 }
 
+// TestMemoryUserRepository chạy bộ test chung của UserRepository trên bản in-memory.
+func TestMemoryUserRepository(t *testing.T) {
+	runUserRepositoryTests(t, func(*testing.T) UserRepository {
+		return NewMemoryRepository()
+	})
+}
+
 // TestStatusValid: 4 trạng thái hợp lệ, chuỗi lạ thì không.
 // Không phụ thuộc bản cài đặt nào nên không nằm trong bộ test chung.
 func TestStatusValid(t *testing.T) {

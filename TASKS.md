@@ -724,14 +724,26 @@ Package `internal/auth`, chỉ chứa logic, không có HTTP:
   2. Quên `WithExpirationRequired` → token không có `exp` sống vĩnh viễn (thư viện chỉ kiểm exp NẾU có).
   3. `sub` phải là CHUỖI (`"42"`), không phải số; parse không kiểm `> 0` thì token `sub="0"` có thể trùng giá trị mặc định "chưa đăng nhập".
 
-## T-303 | Stage 3 | assignee: worker-backend | status: todo
+## T-303 | Stage 3 | assignee: worker-backend | status: review
 **Goal**
 Đổi repository theo mục "Repository" cho cả Memory và Postgres. Cập nhật bộ test chung và thêm test phân quyền + UserRepository.
 **File được sửa**: `internal/repository/**`, `go.mod`, `go.sum`
 **File KHÔNG được sửa**: `internal/handler/**` (sửa ở T-304), `internal/db/**` (chỉ sinh bằng sqlc), `cmd/**`
 **Phụ thuộc**: T-301.
 **Done khi**: `go test -race ./internal/repository/` (Memory) xanh; `make test-integration` xanh và test Postgres không SKIP.
-**Review note**: (worker ghi)
+**Review note**:
+- Luồng: interface đổi đúng spec (`GetByID/List/UpdateStatus` nhận `userID`); thêm `User` (`PasswordHash` tag `json:"-"`), `UserRepository`, `ErrEmailTaken`. Postgres: truyền `user_id` xuống các câu sqlc đã lọc ở T-301; `CreateUser` dùng `errors.As(err, &*pgconn.PgError)` + `Code == "23505"` → `ErrEmailTaken`. Memory: `GetByID`/`UpdateStatus` coi đơn của user khác như không có; `List` duyệt lùi từ `lastID`, bỏ đơn của user khác, đếm offset trên đơn CỦA user; users lưu trong map key = email (cùng mutex).
+- Đã kiểm tra:
+  - `go test -race -count=1 ./internal/repository/` (Memory) xanh.
+  - `make migrate-test` (orders_test lên version 2) rồi `TEST_DATABASE_URL=... go test -race -count=1 -v ./internal/repository/`: PASS cả `TestPostgresRepository`, `TestPostgresUserRepository`, `TestPostgresForeignKey`, `TestPostgresConcurrentUpdateStatus`, `TestPostgresCreateRollback`, không SKIP.
+  - `make test-integration` (chạy `go test ./...`) ở commit NÀY chưa xanh vì `internal/handler` và `cmd/api` còn dùng interface cũ (T-303 không được sửa 2 chỗ đó). Chạy lại đầy đủ ở cuối T-305.
+  - `EXPLAIN` câu list (tắt seqscan + bitmapscan, DB nhỏ): `Index Scan using orders_user_created_idx`, `Index Cond: (user_id = 1)`, không có `Sort`.
+- Test mới trong bộ chung: `OtherUserCannotSee` (B đọc/đổi đơn của A → `ErrNotFound`, đơn A vẫn pending, B list rỗng), `ListOnlyOwnOrders` (đơn A/B xen kẽ id 1..5: A → `{5,3,1}`, offset/limit tính trên đơn của A, B → `{4,2}`), bộ `runUserRepositoryTests` (tạo + lấy lại, trùng email → `ErrEmailTaken` và hash cũ không bị ghi đè, không có → `ErrNotFound`). Thêm `TestPostgresForeignKey` (đơn của user 999 → lỗi).
+- Làm thêm/khác spec: `truncate` của test Postgres giờ TRUNCATE cả `users` và tạo sẵn 2 user (id 1, 2), vì FK chặn mọi INSERT đơn khi chưa có user. Test dùng hằng `userA=1`, `userB=2` thay cho 7/8. `ErrNotFound` đổi chữ thành `"not found"` (dùng chung cho đơn và user; handler không dùng chuỗi này).
+- 3 chỗ dễ sai nhất:
+  1. Memory `List` giữ cách cũ `lastID - offset` → sai khi có nhiều user (offset phải tính trên đơn của user). Có test `ListOnlyOwnOrders` bắt.
+  2. Phát hiện trùng email bằng SELECT trước rồi INSERT → race khi 2 request đăng ký cùng lúc. Phải để UNIQUE chặn và đọc mã `23505` (không so chuỗi lỗi).
+  3. Quên seed user trong test Postgres → mọi test tạo đơn fail vì FK (dễ nhầm là lỗi code).
 
 ## T-304 | Stage 3 | assignee: worker-backend | status: todo
 **Goal**

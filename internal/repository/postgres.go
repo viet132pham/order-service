@@ -6,12 +6,13 @@ import (
 	"fmt"
 
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgxpool"
 
 	"github.com/viet132pham/order-service/internal/db"
 )
 
-// PostgresRepository lưu đơn hàng trong PostgreSQL, dùng code do sqlc sinh (internal/db).
+// PostgresRepository lưu đơn hàng và user trong PostgreSQL, dùng code do sqlc sinh (internal/db).
 //
 // pgxpool.Pool là "hồ" kết nối (connection pool): giữ sẵn vài kết nối tới DB và cho các
 // request mượn rồi trả lại, thay vì mở/đóng kết nối mới cho mỗi request (rất chậm).
@@ -22,8 +23,11 @@ type PostgresRepository struct {
 	q    *db.Queries // các hàm sqlc chạy thẳng trên pool (ngoài transaction)
 }
 
-// Kiểm tra lúc biên dịch: PostgresRepository phải cài đủ OrderRepository.
-var _ OrderRepository = (*PostgresRepository)(nil)
+// Kiểm tra lúc biên dịch: PostgresRepository phải cài đủ cả hai interface.
+var (
+	_ OrderRepository = (*PostgresRepository)(nil)
+	_ UserRepository  = (*PostgresRepository)(nil)
+)
 
 // NewPostgresRepository tạo repository dùng pool cho trước.
 // Pool do main.go tạo và đóng (defer pool.Close()); repository chỉ mượn.
@@ -118,9 +122,10 @@ func (r *PostgresRepository) Create(ctx context.Context, o Order) (Order, error)
 	return toOrder(row, items), nil
 }
 
-// GetByID lấy đơn kèm items. Không có đơn → ErrNotFound.
-func (r *PostgresRepository) GetByID(ctx context.Context, id int64) (Order, error) {
-	row, err := r.q.GetOrder(ctx, id)
+// GetByID lấy đơn kèm items, chỉ khi đơn thuộc userID (SQL: WHERE id AND user_id).
+// Không có đơn, hoặc đơn của user khác → ErrNotFound.
+func (r *PostgresRepository) GetByID(ctx context.Context, userID, id int64) (Order, error) {
+	row, err := r.q.GetOrder(ctx, db.GetOrderParams{ID: id, UserID: userID})
 	if errors.Is(err, pgx.ErrNoRows) {
 		return Order{}, ErrNotFound
 	}
@@ -134,12 +139,14 @@ func (r *PostgresRepository) GetByID(ctx context.Context, id int64) (Order, erro
 	return toOrder(row, items[id]), nil
 }
 
-// List trả một trang đơn mới nhất trước (created_at DESC, id DESC), mỗi đơn đủ items.
+// List trả một trang đơn CỦA userID, mới nhất trước (created_at DESC, id DESC), mỗi đơn
+// đủ items. Câu SQL WHERE user_id ... ORDER BY created_at DESC, id DESC dùng index
+// orders_user_created_idx.
 // Tổng cộng 2 câu SQL dù trang có bao nhiêu đơn: 1 câu lấy đơn + 1 câu lấy items.
 //
 // Hai câu chạy ngoài transaction vẫn nhất quán: đơn và items của nó được commit cùng lúc
 // (Create dùng một transaction), không có Delete, nên đơn nào thấy ở câu 1 thì items đã có.
-func (r *PostgresRepository) List(ctx context.Context, limit, offset int) ([]Order, error) {
+func (r *PostgresRepository) List(ctx context.Context, userID int64, limit, offset int) ([]Order, error) {
 	// Giữ đúng hành vi bản in-memory (cùng bộ test): offset âm coi như 0, limit <= 0 → [].
 	// Không chặn thì Postgres báo lỗi "OFFSET/LIMIT must not be negative".
 	if offset < 0 {
@@ -149,7 +156,7 @@ func (r *PostgresRepository) List(ctx context.Context, limit, offset int) ([]Ord
 		return []Order{}, nil
 	}
 
-	rows, err := r.q.ListOrders(ctx, db.ListOrdersParams{Limit: int64(limit), Offset: int64(offset)})
+	rows, err := r.q.ListOrders(ctx, db.ListOrdersParams{UserID: userID, Limit: int64(limit), Offset: int64(offset)})
 	if err != nil {
 		return nil, fmt.Errorf("list orders: %w", err)
 	}
@@ -176,7 +183,8 @@ func (r *PostgresRepository) List(ctx context.Context, limit, offset int) ([]Ord
 //
 //  1. BEGIN
 //  2. SELECT status ... FOR UPDATE: khóa dòng; transaction khác muốn đổi đơn này phải chờ
-//     tới khi transaction này COMMIT/ROLLBACK. Không có dòng → ErrNotFound.
+//     tới khi transaction này COMMIT/ROLLBACK. Không có dòng (hoặc đơn của user khác,
+//     vì WHERE có user_id) → ErrNotFound.
 //  3. CanTransition sai → rollback (qua defer), trả ErrInvalidTransition.
 //  4. UPDATE ... RETURNING
 //  5. COMMIT (nhả khóa)
@@ -184,7 +192,7 @@ func (r *PostgresRepository) List(ctx context.Context, limit, offset int) ([]Ord
 // Không khóa thì hai request "paid" chạy cùng lúc đều đọc thấy "pending", đều qua kiểm tra
 // và đều ghi → cả hai báo thành công (vd trừ tiền hai lần). Có FOR UPDATE thì request thứ hai
 // đọc sau khi request đầu commit, thấy "paid" → paid→paid sai luật → 409.
-func (r *PostgresRepository) UpdateStatus(ctx context.Context, id int64, to Status) (Order, error) {
+func (r *PostgresRepository) UpdateStatus(ctx context.Context, userID, id int64, to Status) (Order, error) {
 	tx, err := r.pool.Begin(ctx)
 	if err != nil {
 		return Order{}, fmt.Errorf("begin: %w", err)
@@ -192,7 +200,7 @@ func (r *PostgresRepository) UpdateStatus(ctx context.Context, id int64, to Stat
 	defer tx.Rollback(ctx)
 	qtx := r.q.WithTx(tx)
 
-	current, err := qtx.GetOrderStatusForUpdate(ctx, id)
+	current, err := qtx.GetOrderStatusForUpdate(ctx, db.GetOrderStatusForUpdateParams{ID: id, UserID: userID})
 	if errors.Is(err, pgx.ErrNoRows) {
 		return Order{}, ErrNotFound
 	}
@@ -205,7 +213,7 @@ func (r *PostgresRepository) UpdateStatus(ctx context.Context, id int64, to Stat
 		return Order{}, fmt.Errorf("%w: %s to %s", ErrInvalidTransition, from, to)
 	}
 
-	row, err := qtx.UpdateOrderStatus(ctx, db.UpdateOrderStatusParams{ID: id, Status: string(to)})
+	row, err := qtx.UpdateOrderStatus(ctx, db.UpdateOrderStatusParams{ID: id, UserID: userID, Status: string(to)})
 	if err != nil {
 		return Order{}, fmt.Errorf("update status: %w", err)
 	}
@@ -217,4 +225,50 @@ func (r *PostgresRepository) UpdateStatus(ctx context.Context, id int64, to Stat
 		return Order{}, fmt.Errorf("commit: %w", err)
 	}
 	return toOrder(row, items[id]), nil
+}
+
+// toUser chuyển một dòng bảng users (kiểu của sqlc) sang repository.User.
+// .UTC() cùng lý do như toOrder: pgx trả time theo múi giờ của máy.
+func toUser(row db.User) User {
+	return User{
+		ID:           row.ID,
+		Email:        row.Email,
+		PasswordHash: row.PasswordHash,
+		CreatedAt:    row.CreatedAt.UTC(),
+	}
+}
+
+// pgUniqueViolation là mã lỗi SQLSTATE của Postgres khi vi phạm ràng buộc UNIQUE.
+const pgUniqueViolation = "23505"
+
+// CreateUser INSERT user mới. Email trùng → ErrEmailTaken.
+//
+// Không SELECT kiểm tra trước: hai request đăng ký cùng email chạy song song đều thấy
+// "chưa có" rồi cùng INSERT. Để ràng buộc UNIQUE của DB chặn, rồi đọc mã lỗi 23505.
+// errors.As lấy *pgconn.PgError ra từ lỗi (kể cả khi đã bị bọc) để đọc Code.
+// Lỗi hay gặp: so chuỗi lỗi ("duplicate key...") thay vì Code → vỡ khi đổi ngôn ngữ/phiên bản DB.
+// Bảng users chỉ có một UNIQUE (email; id là IDENTITY ALWAYS nên không trùng được),
+// nên 23505 ở đây chắc chắn là trùng email.
+func (r *PostgresRepository) CreateUser(ctx context.Context, email, passwordHash string) (User, error) {
+	row, err := r.q.CreateUser(ctx, db.CreateUserParams{Email: email, PasswordHash: passwordHash})
+	var pgErr *pgconn.PgError
+	if errors.As(err, &pgErr) && pgErr.Code == pgUniqueViolation {
+		return User{}, ErrEmailTaken
+	}
+	if err != nil {
+		return User{}, fmt.Errorf("insert user: %w", err)
+	}
+	return toUser(row), nil
+}
+
+// GetUserByEmail tìm user theo email. Không có → ErrNotFound.
+func (r *PostgresRepository) GetUserByEmail(ctx context.Context, email string) (User, error) {
+	row, err := r.q.GetUserByEmail(ctx, email)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return User{}, ErrNotFound
+	}
+	if err != nil {
+		return User{}, fmt.Errorf("get user: %w", err)
+	}
+	return toUser(row), nil
 }
