@@ -795,7 +795,7 @@ Package `internal/config` (mục "Cấu hình") có test bằng `t.Setenv`. `cmd
   2. Đóng pool trước server → request đang chạy dở lỗi "closed pool" → 500. Thứ tự phải là server trước, DB sau.
   3. Coi `http.ErrServerClosed` là lỗi → tắt bình thường mà exit 1 (Docker/K8s tưởng app crash); hoặc gọi `os.Exit` trong `run()` → bỏ qua mọi `defer`.
 
-## T-306 | Stage 3 | assignee: worker-devops | status: todo
+## T-306 | Stage 3 | assignee: worker-devops | status: review
 **Goal**
 - `.env.example`: thêm `JWT_SECRET` với giá trị CHỈ dùng cho dev, dài ≥ 32 byte; chú thích rằng production phải tự sinh (vd `openssl rand -hex 32`).
 - `Makefile`: thêm `JWT_SECRET ?=` (cùng giá trị dev) và export biến này.
@@ -817,7 +817,20 @@ Package `internal/config` (mục "Cấu hình") có test bằng `t.Setenv`. `cmd
 **File KHÔNG được sửa**: `internal/**`, `cmd/**`, `migrations/**`, `go.mod`
 **Phụ thuộc**: viết theo spec được ngay; chạy thật cần T-305 đã merge.
 **Done khi**: `bash -n` qua; sau khi backend merge thì `make smoke` PASS 2 lần liên tiếp.
-**Review note**: (worker ghi)
+**Review note**:
+- Luồng chạy: `make run` (Makefile export `JWT_SECRET` dev 46 byte, `.env` có thì `.env`/shell được ưu tiên) → `make smoke`: register A → 409 trùng → login sai 401 → login A lấy token → `/orders` không token 401 + `WWW-Authenticate` → tạo/xem/list/PATCH đơn kèm `Authorization: Bearer` → 404 id lạ → register + login B, B xem đơn A → 404. Email `smoke-{a,b}-$(date +%s)-$RANDOM@example.com`, body JSON tạo bằng `jq -n --arg`.
+- Thêm ngoài danh sách bước (vẫn trong spec "API mới"): bước 1 kiểm tra không có `password_hash`; bước 4 kiểm tra `token_type == "Bearer"`, `expires_in == 900`; bước 6 kiểm tra `user_id` = id của A; bước 8 kiểm tra list của A có ĐÚNG 1 đơn (thấy đơn người khác là lọc user hỏng).
+- Đã kiểm tra:
+  - `bash -n scripts/smoke.sh`: qua.
+  - `BASE_URL=http://localhost:1 bash scripts/smoke.sh` → `FAIL [1. POST /auth/register A → 201]: không gọi được ...`, exit 1.
+  - `make -n smoke` → `bash scripts/smoke.sh`. `make -pn run` có `JWT_SECRET = dev-only-...`; đặt `JWT_SECRET` ở shell thì shell thắng. Chạy target tạm (file ngoài repo) in env của lệnh con: `JWT_SECRET` có (46 byte), `TEST_DATABASE_URL` KHÔNG có (giữ quyết định cũ).
+  - Server giả theo spec (Go, file trong scratchpad /tmp, không commit, cổng 8084): `make smoke` PASS 12/12 hai lần liên tiếp. Hai bản server cố ý sai: bỏ lọc user → FAIL bước 12 (nhận 200); bỏ header `WWW-Authenticate` → FAIL bước 5. Smoke bắt được lỗi thật, không chỉ "xanh".
+  - `gofmt -l .` rỗng; `go vet ./...` sạch; `go test ./...` xanh (chưa có code Stage 3 của backend).
+  - CHƯA kiểm được: chạy với api thật (chờ T-305 merge), "`make smoke` PASS 2 lần" trên api thật.
+- 3 chỗ dễ sai nhất:
+  1. Lấy token kiểu `TOKEN=$(login ...)`: hàm chạy trong subshell, dòng `FAIL [...]` bị nuốt vào biến, người chạy chỉ thấy script dừng im lặng. Vì vậy `login` chỉ kiểm tra rồi để body trong file, người gọi tự `jq -r .access_token`.
+  2. `.env` dạng KEY=VALUE được Makefile đọc nguyên văn: bọc `JWT_SECRET` trong dấu nháy thì dấu nháy thành một phần secret (token ký bằng make khác token ký bằng shell). Thêm nữa: `.env` cũ (copy trước Stage 3) không có `JWT_SECRET` nên Makefile dùng giá trị mặc định; chạy `go run` trực tiếp không qua make thì api không khởi động.
+  3. Email cố định trong smoke: lần chạy thứ hai bước 1 trả 409 thay vì 201, smoke đỏ dù server đúng. Tương tự, bước 8 chỉ đúng "đúng 1 đơn" vì A là user mới tạo trong lần chạy này.
 
 ---
 
