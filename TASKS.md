@@ -919,3 +919,21 @@ Kiểm tra trên bản gộp `main` + `worker-devops` + `worker-backend`, compos
 - README: thứ tự lệnh chạy lần đầu đúng; mục "Quyết định thiết kế" có 3 ý đúng spec; có cảnh báo `db-reset` xóa dữ liệu.
 - Điểm worker nêu rất đáng giữ: cổng 8080 bị chiếm thì `make smoke` mặc định có thể PASS nhầm vào server khác. Luôn đặt `BASE_URL` khớp `PORT`.
 - Stage 2 hoàn tất.
+
+## Review Stage 3: T-301..T-305 (worker-backend, 900aa35..c23e5e8) + T-306 (worker-devops, b659475) — APPROVE, ĐÃ MERGE
+
+Kiểm tra trên bản gộp main + 2 nhánh (DB dùng chung, không chạy lệnh xóa dữ liệu): merge không xung đột; gofmt, go vet sạch; `go test -race ./...` xanh (auth, config, handler, repository); `make migrate-up` (DB dev đã ở version 2); `make test-integration` xanh; api PORT=8082 + `make smoke` (12 bước) PASS 2 lần liên tiếp; `kill -TERM` → log `shutdown complete`, exit 0.
+
+**Bảo mật (lead đọc kỹ)**
+- JWT: `WithValidMethods(HS256)` + `WithExpirationRequired`; `sub` phải > 0; mọi lỗi parse bọc `ErrInvalidToken` → 401 + `WWW-Authenticate`. Đúng spec.
+- Login: cùng câu lỗi cho sai email/sai mật khẩu; email không tồn tại vẫn chạy bcrypt với `dummyHash`. Lead đã kiểm `dummyHash` là hash bcrypt HỢP LỆ (cost 10, so mất ~51ms). Hash sai định dạng thì bcrypt trả lỗi ngay và mất tác dụng chống dò.
+- Lọc theo user nằm trong SQL (`WHERE id = $1 AND user_id = $2`, cả ở `FOR UPDATE` và `UPDATE`): không có đường nào quên lọc.
+- Response register không có `password_hash` (tag `json:"-"`); smoke kiểm điều này.
+
+**Phần làm khác spec: CHẤP NHẬN**
+- Gộp thành `handler.NewRouter(orders, users, tokens)`: hợp lý, để 404/405 JSON áp cho mọi route. 404/405 dưới `/orders` không cần token: không lộ dữ liệu.
+- Login không validate định dạng email/độ dài mật khẩu (sai gì cũng 401): đúng hơn spec, vì báo "email sai định dạng" ở login chẳng giúp ai.
+- `go build` không qua ở các commit giữa (T-301, T-303, T-304) do chia file theo task: chấp nhận cho lần này. Lần sau lead chia task theo lát dọc (mỗi task build được) hoặc cho phép sửa file của task kế tiếp.
+
+**Vấn đề đã biết (dữ liệu dev, KHÔNG chặn merge)**
+- DB dev có đơn cũ `user_id = 1` từ Stage 1–2. User đăng ký đầu tiên trên DB dev nhận id 1 nên "sở hữu" các đơn đó. Chỉ là dữ liệu dev (chưa có production, DB test luôn sạch). Không sửa vì lần này cấm lệnh xóa dữ liệu. Bài học cho production: trước khi thêm khóa ngoại cho dữ liệu cũ, gán đơn mồ côi cho một user "legacy" riêng (hoặc cho IDENTITY của `users` bắt đầu sau `max(orders.user_id)`), rồi mới `VALIDATE CONSTRAINT`.
