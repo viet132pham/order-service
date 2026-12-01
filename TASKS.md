@@ -393,7 +393,7 @@ Thêm target Makefile (mỗi target một dòng chú thích tiếng Việt, khai
 **Done khi**: `make db-up`, `make db-psql`, `make db-down` chạy được; `make -n migrate-up migrate-test test-integration sqlc` in đúng lệnh; sau khi T-203 merge thì `make migrate-up && make migrate-down && make migrate-up` chạy không lỗi.
 **Review note**: (worker ghi)
 
-## T-203 | Stage 2 | assignee: worker-backend | status: todo
+## T-203 | Stage 2 | assignee: worker-backend | status: review
 **Goal**
 Migration đầu tiên (golang-migrate, đánh số tuần tự):
 - `migrations/000001_create_orders.up.sql`: 2 bảng + CHECK + 2 index đúng như mục "Schema" và "Index" ở trên.
@@ -407,7 +407,29 @@ Migration đầu tiên (golang-migrate, đánh số tuần tự):
 - `migrate up`, `migrate down 1`, `migrate up` trên DB trống đều chạy không lỗi.
 - Trong psql: INSERT đơn có `status='done'` hoặc `total=-1` bị CHECK chặn; xóa một đơn thì items bị xóa theo (CASCADE).
 - `EXPLAIN SELECT * FROM orders WHERE user_id = 1 ORDER BY created_at DESC, id DESC LIMIT 20;` sau khi `SET enable_seqscan = off;` thấy `Index Scan using orders_user_created_idx` và KHÔNG có node `Sort`. Dán kết quả EXPLAIN vào Review note. (Bảng ít dòng thì Postgres vẫn chọn quét cả bảng vì rẻ hơn, nên mới cần `enable_seqscan = off` để kiểm tra.)
-**Review note**: (worker ghi)
+**Review note** (worker-backend):
+Luồng chạy:
+1. `migrate -path migrations -database "$DATABASE_URL" up` đọc bảng `schema_migrations` để biết đang ở version nào, chạy các file `*.up.sql` chưa chạy theo số thứ tự, rồi ghi version mới (ở đây là 1).
+2. File up tạo `orders` (IDENTITY `GENERATED ALWAYS`, CHECK cho `user_id`, `status`, `total`), rồi `order_items` (FK `ON DELETE CASCADE`, CHECK cho `product_id`, `quantity`, `price`), rồi 2 index.
+3. `migrate ... down 1` chạy file down: `DROP TABLE order_items` trước (vì có FK trỏ tới `orders`), rồi `orders`. Index bị xóa theo bảng.
+4. golang-migrate chạy mỗi file trong một transaction; DDL của Postgres rollback được, nên lỗi giữa file thì không để lại bảng dở.
+Đã kiểm tra (Postgres 17 chạy tạm bằng `docker run`, cổng 127.0.0.1:55432, vì T-201 chưa merge):
+- `migrate up` → `down 1` → `up` → `version` = 1, không lỗi.
+- `status='done'`, `total=-1`, `user_id=0`, item `quantity=0` đều bị CHECK chặn. INSERT tự ghi `id` bị chặn (`GENERATED ALWAYS`). Đơn có 2 item, xóa đơn → còn 0 item (CASCADE).
+- EXPLAIN (bảng có 20.000 đơn / 200 user, đã `ANALYZE`, `SET enable_seqscan = off`):
+```
+ Limit  (cost=0.29..64.79 rows=20 width=48)
+   ->  Index Scan using orders_user_created_idx on orders  (cost=0.29..326.02 rows=101 width=48)
+         Index Cond: (user_id = 1)
+```
+  Không có node `Sort`. Không `SET` gì Postgres cũng chọn đúng plan này khi có dữ liệu.
+- Lưu ý cho lead: trên bảng TRỐNG, chỉ `enable_seqscan = off` thì Postgres chọn `Bitmap Index Scan` + `Sort` (bitmap scan không giữ thứ tự index). Phải thêm `SET enable_bitmapscan = off` mới ra `Index Scan` không `Sort`. Bản kiểm tra trong Done khi nên có thêm dòng này, hoặc chạy trên bảng có dữ liệu.
+
+3 chỗ dễ sai nhất:
+1. Sửa file migration đã chạy ở máy khác (hoặc đã lên production) → các DB lệch schema mà `schema_migrations` vẫn ghi cùng version. Đổi schema = tạo file mới `000002_...`.
+2. Quên index trên `order_items.order_id`: Postgres không tự tạo index cho FK, lấy items và CASCADE khi xóa đơn đều phải quét cả bảng.
+3. File down sai thứ tự (`orders` trước) → lỗi phụ thuộc; hoặc dùng `DROP ... CASCADE` để "chữa" → âm thầm xóa luôn thứ phụ thuộc khác. Một migration lỗi giữa chừng mà không nằm trong transaction sẽ để version ở trạng thái `dirty`, phải `migrate force N` sau khi sửa tay.
+
 
 ## T-204 | Stage 2 | assignee: worker-backend | status: todo
 **Goal**
