@@ -1,0 +1,15 @@
+# .dockerignore — file/thư mục KHÔNG gửi vào build context (giống .gitignore nhưng cho docker build).
+# Vì sao: "COPY . ." trong Dockerfile copy mọi thứ trong context. Thiếu file này thì .env (chứa secret)
+# có thể nằm trong lớp image của stage build, và .git làm context nặng + mất cache mỗi lần commit.
+
+# Lịch sử git: nặng, đổi mỗi commit (làm mất cache lớp COPY . .)
+.git
+# Biến môi trường local, chứa secret: TUYỆT ĐỐI không vào image
+.env
+# Binary build trên máy, output test/coverage
+bin/
+*.out
+coverage*
+# File của IDE
+.idea/
+.vscode/

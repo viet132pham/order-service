@@ -1027,7 +1027,7 @@ Thiết kế chung cho Stage 5 (lead quyết, worker làm theo):
 - Mỗi commit build được.
 **Review note**: (worker ghi)
 
-## T-502 | Stage 5 | assignee: worker-devops | status: todo
+## T-502 | Stage 5 | assignee: worker-devops | status: in-progress
 **Goal**
 - `Dockerfile`, `.dockerignore` theo mục "Dockerfile". Chú thích tiếng Việt giải thích từng lớp.
 - `docker-compose.yml`: thêm `migrate` và `api` theo các mục trên. Giữ nguyên `postgres`, `redis` (KHÔNG đổi cấu hình làm container cũ bị tạo lại vô cớ).
@@ -1050,7 +1050,19 @@ Thiết kế chung cho Stage 5 (lead quyết, worker làm theo):
 - `API_PORT=8082 docker compose up -d --wait` → postgres, redis, api healthy; migrate `Exited (0)`.
 - `BASE_URL=http://localhost:8082 make smoke` PASS 2 lần.
 - `.env` không có trong image (`docker run --rm --entrypoint /api order-service-api:dev -h` không cần; kiểm bằng `docker save` hoặc `docker history` rằng không COPY `.env`).
-**Review note**: (worker ghi)
+**Review note** (worker-devops, lượt 1: viết xong, CHƯA kiểm phần cần T-501):
+- Đã kiểm:
+  - `docker compose config -q` OK; thiếu `JWT_SECRET` → compose báo lỗi ngay (exit 15).
+  - `docker compose build api` qua; image `order-service-api:dev` 14.8MB (binary 12.7MB).
+  - `docker run --rm --entrypoint "" order-service-api:dev id` lỗi `executable file not found` (không có shell/id).
+  - `docker inspect` → `User=65532`, `Entrypoint=[/api]`.
+  - `.env` không có trong image: `docker history` không có lệnh nào nhắc `.env`; `docker export` chỉ thấy file `api` của ta.
+  - `docker compose run --rm --no-deps migrate` 2 lần → `no change`, exit 0 (DB ở version 2).
+  - gofmt sạch; `go vet`, `go test ./...` xanh; `make -n docker-build up down logs` đúng lệnh, không target nào dùng `-v`.
+- Tag migrate: `migrate/migrate:v4.19.1` (đã `docker pull` thành công; bản mới nhất có trong v4.19.x).
+- Lưu ý cho lead: config-hash của postgres khác nhau giữa các worktree vì bind mount `./scripts/db-init` là đường dẫn tuyệt đối theo worktree (có sẵn từ trước, không do T-502). Container hiện tại tạo từ `/home/zit/order-service`. Chạy `up`/`run` (không `--no-deps`) từ os-devops/os-backend sẽ TẠO LẠI container postgres (dữ liệu vẫn còn vì volume giữ nguyên, nhưng gián đoạn worker khác). Vì vậy migrate kiểm bằng `--no-deps`; `up --wait` nên chạy từ worktree `order-service` sau khi merge.
+- `.env` của worktree os-devops (bản cũ, không commit) thiếu `JWT_SECRET`/`REDIS_URL`; kiểm tra bằng `export JWT_SECRET=...`.
+- Chưa kiểm (chờ T-501): `API_PORT=8082 docker compose up -d --wait` (api healthy, migrate Exited 0), `make smoke` 2 lần.
 
 ---
 

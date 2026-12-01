@@ -1,7 +1,8 @@
-# docker-compose.yml — hạ tầng chạy local cho order-service.
-# Stage 4: Postgres (dữ liệu chính) + Redis (cache, rate limit); RabbitMQ... thêm ở các stage sau.
+# docker-compose.yml — chạy order-service local bằng Docker.
+# Stage 5: Postgres (dữ liệu chính) + Redis (cache, rate limit) + migrate (chạy migration một lần rồi thoát)
+# + api (image build từ Dockerfile). RabbitMQ và container worker thêm ở Stage 6.
 #
-# Lệnh hay dùng (Makefile bọc sẵn: make db-up / db-down / db-reset / redis-cli):
+# Lệnh hay dùng (Makefile bọc sẵn: make up / down / logs / docker-build / db-up / db-reset / redis-cli):
 #   docker compose up -d --wait   chạy nền, đợi tới khi healthcheck báo healthy
 #   docker compose down           dừng và xoá container, GIỮ volume → dữ liệu còn
 #   docker compose down -v        LỆNH PHÁ HUỶ: xoá cả volume pgdata → MẤT HẾT dữ liệu
@@ -60,6 +61,70 @@ services:
       interval: 2s
       timeout: 3s
       retries: 15
+    restart: unless-stopped
+
+  # migrate: chạy migration lên DB rồi THOÁT (không phải service chạy mãi).
+  # Vì sao tách service riêng thay vì để api tự migrate lúc khởi động:
+  #   - api chạy nhiều bản (scale) thì nhiều bản cùng migrate một lúc → tranh nhau khóa, khó đoán.
+  #   - api không cần quyền sửa schema; image api không phải chứa file migration.
+  #   - migrate lỗi → api KHÔNG khởi động (xem depends_on của api). Đây là điều mong muốn:
+  #     code mới chạy trên schema cũ còn tệ hơn là không chạy.
+  # Chạy lại nhiều lần an toàn: DB đã ở version mới nhất thì migrate báo "no change" và exit 0.
+  migrate:
+    # Ghim phiên bản cụ thể (không dùng :latest): bản mới có thể đổi hành vi mà ta không biết.
+    image: migrate/migrate:v4.19.1
+    volumes:
+      # :ro = chỉ đọc. File migration lấy thẳng từ repo, không phải build image riêng.
+      - ./migrations:/migrations:ro
+    # Host là "postgres" (tên service), KHÔNG phải localhost: trong container, localhost là chính
+    # container migrate. Docker có DNS nội bộ: tên service → IP container trong mạng của project.
+    # Cổng 5432 là cổng TRONG mạng docker, không phụ thuộc POSTGRES_PORT (cổng mở ra máy).
+    command:
+      - "-path"
+      - "/migrations"
+      - "-database"
+      - "postgres://${POSTGRES_USER:-order}:${POSTGRES_PASSWORD:-order}@postgres:5432/${POSTGRES_DB:-orders}?sslmode=disable"
+      - "up"
+    depends_on:
+      postgres:
+        # Đợi Postgres healthy (pg_isready OK), không chỉ "container đã chạy".
+        condition: service_healthy
+    # Chạy xong là thôi; restart sẽ chạy migrate lặp vô hạn.
+    restart: "no"
+
+  api:
+    # build: . → dùng Dockerfile ở thư mục này; image: đặt tên cho image build ra.
+    build: .
+    image: order-service-api:dev
+    environment:
+      # Cổng api nghe TRONG container; cổng mở ra máy chỉnh bằng API_PORT bên dưới.
+      PORT: "8080"
+      # Host "postgres"/"redis", KHÔNG phải localhost (cùng lý do như service migrate).
+      # Viết thẳng ở đây, KHÔNG dùng ${DATABASE_URL}: biến đó trong .env trỏ localhost cho `make run` trên máy.
+      DATABASE_URL: "postgres://${POSTGRES_USER:-order}:${POSTGRES_PASSWORD:-order}@postgres:5432/${POSTGRES_DB:-orders}?sslmode=disable"
+      REDIS_URL: "redis://redis:6379/0"
+      # ":?" = bắt buộc: thiếu JWT_SECRET (cả trong shell lẫn .env) thì compose báo lỗi NGAY, không tạo container.
+      # Cố ý KHÔNG có giá trị mặc định: mặc định trong file commit lên git thì ai cũng biết khóa ký token.
+      JWT_SECRET: "${JWT_SECRET:?JWT_SECRET chưa đặt: cp .env.example .env hoặc export JWT_SECRET (>= 32 byte)}"
+    ports:
+      # Chỉ bind 127.0.0.1 như Postgres/Redis. API_PORT đổi được khi 8080 trên máy đã bị chiếm.
+      - "127.0.0.1:${API_PORT:-8080}:8080"
+    depends_on:
+      migrate:
+        # Chỉ bật api khi migrate chạy xong và exit 0. Migrate lỗi → api không khởi động.
+        condition: service_completed_successfully
+      redis:
+        condition: service_healthy
+    healthcheck:
+      # distroless không có shell/curl/wget, nên dùng chính binary: /api -healthcheck gọi
+      # GET http://127.0.0.1:$PORT/healthz, 200 → exit 0 (healthy), khác → exit 1.
+      # Dạng "CMD" (không phải CMD-SHELL) vì CMD-SHELL cần /bin/sh.
+      test: ["CMD", "/api", "-healthcheck"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+      # Trong 5s đầu, check lỗi không bị tính vào retries (cho api thời gian kết nối DB).
+      start_period: 5s
     restart: unless-stopped
 
 volumes:
